@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../services/auth_service.dart';
-import 'home_screen.dart';
 import 'signup_screen.dart';
+import 'verify_email_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -41,21 +41,36 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _isLoading = true);
 
     try {
-      final user = await AuthService.login(
-        email: _emailController.text.trim(),
-        password: _passwordController.text,
+      final email = _emailController.text.trim();
+      final password = _passwordController.text;
+
+      // Step 1: password is checked and a 6-digit code is emailed.
+      // The token only comes after the code is entered (step 2).
+      final sentTo = await AuthService.login(
+        email: email,
+        password: password,
       );
 
       if (!mounted) return;
 
-      Navigator.of(context).pushAndRemoveUntil(
+      Navigator.of(context).push(
         MaterialPageRoute(
-          builder: (_) => HomeScreen(
-            name: user['displayName'] as String,
-            huddleId: user['huddleId'] as String,
+          builder: (_) => VerifyEmailScreen(
+            email: sentTo,
+            isLogin: true,
+            password: password,
           ),
         ),
-        (route) => false,
+      );
+    } on VerificationRequiredException catch (e) {
+      if (!mounted) return;
+
+      // Password was right, but the email is not verified yet:
+      // the server just sent a fresh code, so ask for it.
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => VerifyEmailScreen(email: e.email),
+        ),
       );
     } catch (e) {
       if (!mounted) return;

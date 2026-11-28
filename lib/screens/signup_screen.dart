@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../services/auth_service.dart';
-import 'home_screen.dart';
+import 'verify_email_screen.dart';
 
 class SignUpScreen extends StatefulWidget {
   const SignUpScreen({super.key});
@@ -105,7 +105,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
     setState(() => _isLoading = true);
 
     try {
-      final user = await AuthService.register(
+      final result = await AuthService.register(
         huddleId: _huddleIdController.text.trim(),
         displayName: _nameController.text.trim(),
         email: _emailController.text.trim(),
@@ -114,14 +114,14 @@ class _SignUpScreenState extends State<SignUpScreen> {
 
       if (!mounted) return;
 
-      Navigator.of(context).pushAndRemoveUntil(
+      // Account is created but not verified: ask for the emailed code
+      Navigator.of(context).pushReplacement(
         MaterialPageRoute(
-          builder: (_) => HomeScreen(
-            name: user['displayName'] as String,
-            huddleId: user['huddleId'] as String,
+          builder: (_) => VerifyEmailScreen(
+            email: result['email'] as String,
+            emailSent: result['emailSent'] as bool,
           ),
         ),
-        (route) => false,
       );
     } catch (e) {
       if (!mounted) return;
@@ -199,6 +199,7 @@ class _SignUpScreenState extends State<SignUpScreen> {
                       textInputAction: TextInputAction.next,
                       decoration: const InputDecoration(
                         labelText: 'Email',
+                        helperText: 'We will send a verification code here',
                         prefixIcon: Icon(Icons.email_outlined),
                         border: OutlineInputBorder(),
                       ),
