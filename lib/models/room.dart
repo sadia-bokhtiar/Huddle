@@ -100,3 +100,75 @@ class RoomMember {
     );
   }
 }
+
+class RoomMediaItem {
+  final int id;
+  final String title;
+  final String mediaType;
+  final String sourceType;
+  final String fileUrl;
+  final String originalName;
+  final String uploaderName;
+  final String uploaderHuddleId;
+  final DateTime createdAt;
+
+  const RoomMediaItem({
+    required this.id,
+    required this.title,
+    required this.mediaType,
+    required this.sourceType,
+    required this.fileUrl,
+    required this.originalName,
+    required this.uploaderName,
+    required this.uploaderHuddleId,
+    required this.createdAt,
+  });
+
+  bool get isVideo => mediaType == 'video';
+
+  factory RoomMediaItem.fromJson(Map<String, dynamic> json) {
+    final uploader = json['uploader'] as Map<String, dynamic>? ?? const {};
+    return RoomMediaItem(
+      id: (json['mediaId'] as num).toInt(),
+      title: json['title'] as String? ?? 'Room media',
+      mediaType: json['mediaType'] as String? ?? 'video',
+      sourceType: json['sourceType'] as String? ?? 'upload',
+      fileUrl: json['fileUrl'] as String? ?? '',
+      originalName: json['originalName'] as String? ?? '',
+      uploaderName: uploader['displayName'] as String? ?? '',
+      uploaderHuddleId: uploader['huddleId'] as String? ?? '',
+      createdAt:
+          DateTime.tryParse(json['createdAt']?.toString() ?? '')?.toLocal() ??
+          DateTime.now(),
+    );
+  }
+}
+
+class WatchSessionData {
+  final int id;
+  final int roomId;
+  final int mediaId;
+  final int startedBy;
+  final int currentPositionMs;
+  final String playbackStatus;
+
+  const WatchSessionData({
+    required this.id,
+    required this.roomId,
+    required this.mediaId,
+    required this.startedBy,
+    required this.currentPositionMs,
+    required this.playbackStatus,
+  });
+
+  factory WatchSessionData.fromJson(Map<String, dynamic> json) {
+    return WatchSessionData(
+      id: (json['sessionId'] as num).toInt(),
+      roomId: (json['roomId'] as num).toInt(),
+      mediaId: (json['mediaId'] as num).toInt(),
+      startedBy: (json['startedBy'] as num).toInt(),
+      currentPositionMs: (json['currentPositionMs'] as num?)?.toInt() ?? 0,
+      playbackStatus: json['playbackStatus'] as String? ?? 'paused',
+    );
+  }
+}

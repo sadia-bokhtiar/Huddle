@@ -3,13 +3,72 @@ const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
-const { randomInt } = require('crypto');
+const { randomInt, randomUUID } = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const multer = require('multer');
+const { Server } = require('socket.io');
 const pool = require('./db');
 const { sendVerificationCode } = require('./mailer');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+const rtcIceServers = [
+  { urls: 'stun:stun.l.google.com:19302' },
+];
+if (process.env.TURN_URL && process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
+  rtcIceServers.push({
+    urls: process.env.TURN_URL,
+    username: process.env.TURN_USERNAME,
+    credential: process.env.TURN_CREDENTIAL,
+  });
+}
+
+const roomMediaDirectory = path.join(__dirname, 'uploads', 'room-media');
+const allowedMediaTypes = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
+const uploadRoomMedia = multer({
+  storage: multer.diskStorage({
+    destination(_req, _file, callback) {
+      fs.mkdir(roomMediaDirectory, { recursive: true }, (err) =>
+        callback(err, roomMediaDirectory)
+      );
+    },
+    filename(_req, file, callback) {
+      const extension = path.extname(file.originalname).toLowerCase().slice(0, 12);
+      callback(null, `${randomUUID()}${extension}`);
+    },
+  }),
+  limits: { fileSize: 500 * 1024 * 1024, files: 1 },
+  fileFilter(_req, file, callback) {
+    if (!allowedMediaTypes.has(file.mimetype)) {
+      const error = new Error('Upload an MP4, WebM, MOV, JPG, PNG or WebP file');
+      error.statusCode = 415;
+      return callback(error);
+    }
+    callback(null, true);
+  },
+}).single('file');
+
+function parseRoomId(value) {
+  const roomId = Number(value);
+  return Number.isInteger(roomId) && roomId > 0 ? roomId : null;
+}
+
+function runMediaUpload(req, res) {
+  return new Promise((resolve, reject) => {
+    uploadRoomMedia(req, res, (error) => error ? reject(error) : resolve());
+  });
+}
 
 // ---------------------------------------------------------------
 // Helpers
@@ -83,6 +142,10 @@ async function issueEmailCode(userId, email) {
 
 app.get('/', (req, res) => {
   res.json({ message: 'Huddle backend is running' });
+});
+
+app.get('/rtc-config', auth, (_req, res) => {
+  res.json({ iceServers: rtcIceServers });
 });
 
 // ---------------------------------------------------------------
@@ -1012,9 +1075,524 @@ app.post('/rooms/:roomId/messages', auth, async (req, res) => {
   }
 });
 
+
+// Upload media to a room. Uploads are private and are served through the
+// membership-checked file route below instead of public static hosting.
+app.post('/rooms/:roomId/media', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  if (!roomId) return res.status(400).json({ error: 'Invalid room ID' });
+
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+
+    try {
+      await runMediaUpload(req, res);
+    } catch (uploadError) {
+      const status = uploadError.code === 'LIMIT_FILE_SIZE'
+        ? 413
+        : (uploadError.statusCode || 500);
+      return res.status(status).json({
+        error: status === 413
+          ? 'Video or image is too large (maximum 500 MB)'
+          : uploadError.message,
+      });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({ error: 'Choose a file to upload' });
+    }
+
+    const title = typeof req.body?.title === 'string'
+      ? req.body.title.trim().slice(0, 255)
+      : '';
+    const mediaType = req.file.mimetype.startsWith('video/') ? 'video' : 'image';
+    let insertedMediaId;
+
+    try {
+      const [result] = await pool.query(
+        `INSERT INTO media_uploads
+          (room_id, uploader_id, media_type, source_type, media_url,
+           storage_path, mime_type, original_name, title, file_size)
+         VALUES (?, ?, ?, 'upload', ?, ?, ?, ?, ?, ?)`,
+        [
+          roomId,
+          req.userId,
+          mediaType,
+          `/rooms/${roomId}/media/${0}/file`,
+          req.file.filename,
+          req.file.mimetype,
+          req.file.originalname.slice(0, 255),
+          title || req.file.originalname.slice(0, 255),
+          req.file.size,
+        ]
+      );
+
+      const mediaId = result.insertId;
+      insertedMediaId = mediaId;
+      const fileUrl = `/rooms/${roomId}/media/${mediaId}/file`;
+      await pool.query(
+        'UPDATE media_uploads SET media_url = ? WHERE media_id = ?',
+        [fileUrl, mediaId]
+      );
+
+      res.status(201).json({
+        media: {
+          mediaId,
+          roomId,
+          mediaType,
+          sourceType: 'upload',
+          title: title || req.file.originalname.slice(0, 255),
+          originalName: req.file.originalname,
+          mimeType: req.file.mimetype,
+          fileSize: req.file.size,
+          fileUrl,
+          createdAt: new Date(),
+          uploader: { userId: req.userId },
+        },
+      });
+    } catch (databaseError) {
+      if (insertedMediaId) {
+        await pool.query('DELETE FROM media_uploads WHERE media_id = ?', [insertedMediaId])
+          .catch(() => {});
+      }
+      await fs.promises.unlink(path.join(roomMediaDirectory, req.file.filename))
+        .catch(() => {});
+      throw databaseError;
+    }
+  } catch (err) {
+    console.error('Upload room media error:', err);
+    res.status(500).json({ error: 'Could not save the uploaded media' });
+  }
+});
+
+
+// Shared media gallery for room members.
+app.get('/rooms/:roomId/media', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  if (!roomId) return res.status(400).json({ error: 'Invalid room ID' });
+
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+
+    const [rows] = await pool.query(
+      `SELECT m.media_id, m.room_id, m.uploader_id, m.media_type,
+              m.source_type, m.media_url, m.mime_type, m.original_name,
+              m.title, m.file_size, m.thumbnail_url, m.created_at,
+              u.display_name, u.huddle_id
+         FROM media_uploads m
+         JOIN users u ON u.user_id = m.uploader_id
+        WHERE m.room_id = ?
+        ORDER BY m.created_at DESC, m.media_id DESC
+        LIMIT 200`,
+      [roomId]
+    );
+
+    res.json({
+      media: rows.map((row) => ({
+        mediaId: row.media_id,
+        roomId: row.room_id,
+        mediaType: row.media_type,
+        sourceType: row.source_type,
+        title: row.title,
+        originalName: row.original_name,
+        mimeType: row.mime_type,
+        fileSize: Number(row.file_size),
+        fileUrl: row.media_url,
+        thumbnailUrl: row.thumbnail_url,
+        createdAt: row.created_at,
+        uploader: {
+          userId: row.uploader_id,
+          displayName: row.display_name,
+          huddleId: row.huddle_id,
+        },
+      })),
+    });
+  } catch (err) {
+    console.error('Get room media error:', err);
+    res.status(500).json({ error: 'Could not load room media' });
+  }
+});
+
+
+// Stream a private room file only to members, with HTTP range support for seek.
+app.get('/rooms/:roomId/media/:mediaId/file', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const mediaId = Number(req.params.mediaId);
+  if (!roomId || !Number.isInteger(mediaId) || mediaId <= 0) {
+    return res.status(400).json({ error: 'Invalid media address' });
+  }
+
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+
+    const [rows] = await pool.query(
+      `SELECT storage_path, mime_type
+         FROM media_uploads
+        WHERE media_id = ? AND room_id = ? AND source_type = 'upload'
+        LIMIT 1`,
+      [mediaId, roomId]
+    );
+    if (rows.length === 0 || !rows[0].storage_path) {
+      return res.status(404).json({ error: 'Media file not found' });
+    }
+
+    const filePath = path.join(roomMediaDirectory, path.basename(rows[0].storage_path));
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Media file is missing from the server' });
+    }
+
+    res.type(rows[0].mime_type);
+    res.sendFile(filePath);
+  } catch (err) {
+    console.error('Stream room media error:', err);
+    res.status(500).json({ error: 'Could not open the media file' });
+  }
+});
+
+
+// Create or resume the single active watch session for this room.
+app.post('/rooms/:roomId/watch-sessions', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const mediaId = Number(req.body?.mediaId);
+  if (!roomId || !Number.isInteger(mediaId) || mediaId <= 0) {
+    return res.status(400).json({ error: 'Invalid room or media ID' });
+  }
+
+  let connection;
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [roomRows] = await connection.query(
+      'SELECT room_id FROM rooms WHERE room_id = ? FOR UPDATE',
+      [roomId]
+    );
+    if (roomRows.length === 0) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Room not found' });
+    }
+
+    const [mediaRows] = await connection.query(
+      `SELECT media_id, title, media_type
+         FROM media_uploads
+        WHERE media_id = ? AND room_id = ?`,
+      [mediaId, roomId]
+    );
+    if (mediaRows.length === 0) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Media not found in this room' });
+    }
+
+    const [activeRows] = await connection.query(
+      `SELECT session_id, media_id, started_by, current_position_ms,
+              playback_status, updated_at
+         FROM watch_sessions
+        WHERE room_id = ? AND session_status = 'active'
+        ORDER BY session_id DESC LIMIT 1`,
+      [roomId]
+    );
+
+    let session;
+    if (activeRows.length && Number(activeRows[0].media_id) === mediaId) {
+      session = activeRows[0];
+    } else {
+      await connection.query(
+        `UPDATE watch_sessions SET session_status = 'ended'
+          WHERE room_id = ? AND session_status = 'active'`,
+        [roomId]
+      );
+      const [result] = await connection.query(
+        `INSERT INTO watch_sessions (room_id, media_id, started_by)
+         VALUES (?, ?, ?)`,
+        [roomId, mediaId, req.userId]
+      );
+      session = {
+        session_id: result.insertId,
+        media_id: mediaId,
+        started_by: req.userId,
+        current_position_ms: 0,
+        playback_status: 'paused',
+        updated_at: new Date(),
+      };
+    }
+
+    await connection.commit();
+    res.status(201).json({
+      session: {
+        sessionId: session.session_id,
+        roomId,
+        mediaId: session.media_id,
+        startedBy: session.started_by,
+        currentPositionMs: Number(session.current_position_ms),
+        playbackStatus: session.playback_status,
+        updatedAt: session.updated_at,
+        title: mediaRows[0].title,
+        mediaType: mediaRows[0].media_type,
+      },
+    });
+  } catch (err) {
+    if (connection) await connection.rollback();
+    console.error('Create watch session error:', err);
+    res.status(500).json({ error: 'Could not start the watch session' });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+
+// Persist play, pause and seek state. The host or session starter controls it.
+app.patch('/rooms/:roomId/watch-sessions/:sessionId', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const sessionId = Number(req.params.sessionId);
+  const positionMs = Number(req.body?.currentPositionMs);
+  const playbackStatus = req.body?.playbackStatus;
+  if (!roomId || !Number.isInteger(sessionId) || sessionId <= 0 ||
+      !Number.isSafeInteger(positionMs) || positionMs < 0 ||
+      !['playing', 'paused'].includes(playbackStatus)) {
+    return res.status(400).json({ error: 'Invalid playback state' });
+  }
+
+  try {
+    const [rows] = await pool.query(
+      `SELECT ws.session_id, ws.started_by, rm.role
+         FROM watch_sessions ws
+         JOIN room_members rm ON rm.room_id = ws.room_id AND rm.user_id = ?
+        WHERE ws.session_id = ? AND ws.room_id = ?
+          AND ws.session_status = 'active'
+        LIMIT 1`,
+      [req.userId, sessionId, roomId]
+    );
+    if (rows.length === 0) {
+      return res.status(403).json({ error: 'Active session or room membership not found' });
+    }
+    if (Number(rows[0].started_by) !== Number(req.userId) && rows[0].role !== 'host') {
+      return res.status(403).json({ error: 'Only the host or session starter can control playback' });
+    }
+
+    await pool.query(
+      `UPDATE watch_sessions
+          SET current_position_ms = ?, playback_status = ?
+        WHERE session_id = ? AND room_id = ?`,
+      [positionMs, playbackStatus, sessionId, roomId]
+    );
+    res.json({
+      sessionId,
+      roomId,
+      currentPositionMs: positionMs,
+      playbackStatus,
+    });
+  } catch (err) {
+    console.error('Update watch session error:', err);
+    res.status(500).json({ error: 'Could not update playback state' });
+  }
+});
+
+
+app.post('/rooms/:roomId/watch-sessions/:sessionId/reactions', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const sessionId = Number(req.params.sessionId);
+  const reactionType = req.body?.reactionType;
+  const allowedReactions = new Set(['like', 'love', 'laugh', 'wow', 'angry']);
+  if (!roomId || !Number.isInteger(sessionId) || sessionId <= 0 ||
+      !allowedReactions.has(reactionType)) {
+    return res.status(400).json({ error: 'Invalid watch reaction' });
+  }
+
+  try {
+    const [sessions] = await pool.query(
+      `SELECT ws.session_id
+         FROM watch_sessions ws
+         JOIN room_members rm ON rm.room_id = ws.room_id AND rm.user_id = ?
+        WHERE ws.session_id = ? AND ws.room_id = ?
+          AND ws.session_status = 'active'
+        LIMIT 1`,
+      [req.userId, sessionId, roomId]
+    );
+    if (sessions.length === 0) {
+      return res.status(403).json({ error: 'You cannot react in this room' });
+    }
+
+    const [result] = await pool.query(
+      `INSERT INTO watch_reactions (session_id, user_id, reaction_type)
+       VALUES (?, ?, ?)`,
+      [sessionId, req.userId, reactionType]
+    );
+    const [users] = await pool.query(
+      'SELECT display_name, huddle_id FROM users WHERE user_id = ?',
+      [req.userId]
+    );
+    res.status(201).json({
+      reaction: {
+        reactionId: result.insertId,
+        sessionId,
+        userId: req.userId,
+        displayName: users[0]?.display_name,
+        huddleId: users[0]?.huddle_id,
+        reactionType,
+        createdAt: new Date(),
+      },
+    });
+  } catch (err) {
+    console.error('Add watch reaction error:', err);
+    res.status(500).json({ error: 'Could not save the reaction' });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: '*', methods: ['GET', 'POST'] },
+});
+
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+  if (!token) return next(new Error('Not logged in'));
+  try {
+    socket.data.userId = jwt.verify(token, process.env.JWT_SECRET).userId;
+    next();
+  } catch {
+    next(new Error('Invalid or expired token'));
+  }
+});
+
+io.on('connection', (socket) => {
+  socket.on('watch:join', async (payload = {}, acknowledge) => {
+    const roomId = parseRoomId(payload.roomId);
+    if (!roomId || !(await isRoomMember(roomId, socket.data.userId))) {
+      if (typeof acknowledge === 'function') {
+        acknowledge({ ok: false, error: 'You are not a member of this room' });
+      }
+      return;
+    }
+    if (socket.data.watchRoom) socket.leave(`watch:${socket.data.watchRoom}`);
+    socket.data.watchRoom = roomId;
+    socket.join(`watch:${roomId}`);
+    if (typeof acknowledge === 'function') acknowledge({ ok: true });
+  });
+
+  socket.on('watch:state', async (payload = {}) => {
+    const roomId = parseRoomId(payload.roomId);
+    const sessionId = Number(payload.sessionId);
+    const positionMs = Number(payload.currentPositionMs);
+    if (!roomId || socket.data.watchRoom !== roomId ||
+        !Number.isInteger(sessionId) || sessionId <= 0 ||
+        !Number.isSafeInteger(positionMs) || positionMs < 0 ||
+        !['playing', 'paused'].includes(payload.playbackStatus)) return;
+
+    const [sessions] = await pool.query(
+      `SELECT ws.started_by, rm.role
+         FROM watch_sessions ws
+         JOIN room_members rm ON rm.room_id = ws.room_id AND rm.user_id = ?
+        WHERE ws.session_id = ? AND ws.room_id = ?
+          AND ws.session_status = 'active'
+        LIMIT 1`,
+      [socket.data.userId, sessionId, roomId]
+    );
+    if (sessions.length === 0 ||
+        (Number(sessions[0].started_by) !== Number(socket.data.userId) &&
+         sessions[0].role !== 'host')) return;
+
+    socket.to(`watch:${roomId}`).emit('watch:state', {
+      sessionId,
+      currentPositionMs: positionMs,
+      playbackStatus: payload.playbackStatus,
+      updatedBy: socket.data.userId,
+    });
+  });
+
+  socket.on('watch:reaction', (payload = {}) => {
+    const roomId = parseRoomId(payload.roomId);
+    const allowed = ['like', 'love', 'laugh', 'wow', 'angry'];
+    if (!roomId || socket.data.watchRoom !== roomId ||
+        !allowed.includes(payload.reactionType)) return;
+    socket.to(`watch:${roomId}`).emit('watch:reaction', {
+      reactionType: payload.reactionType,
+      userId: socket.data.userId,
+    });
+  });
+
+  socket.on('call:join', async (payload = {}, acknowledge) => {
+    const roomId = parseRoomId(payload.roomId);
+    if (!roomId || !(await isRoomMember(roomId, socket.data.userId))) {
+      socket.emit('call:error', { error: 'You are not a member of this room' });
+      if (typeof acknowledge === 'function') {
+        acknowledge({ ok: false, error: 'You are not a member of this room' });
+      }
+      return;
+    }
+
+    if (socket.data.callRoom) {
+      socket.to(socket.data.callRoom).emit('call:peer-left', { peerId: socket.id });
+      socket.leave(socket.data.callRoom);
+    }
+
+    const [users] = await pool.query(
+      'SELECT user_id, display_name, huddle_id FROM users WHERE user_id = ? LIMIT 1',
+      [socket.data.userId]
+    );
+    const user = users[0];
+    const roomName = `call:${roomId}`;
+    const existingIds = [...(io.sockets.adapter.rooms.get(roomName) || [])]
+      .filter((id) => id !== socket.id);
+    const peers = existingIds.map((id) => {
+      const peerSocket = io.sockets.sockets.get(id);
+      return {
+        peerId: id,
+        user: peerSocket?.data.user || { displayName: 'Room member' },
+      };
+    });
+
+    socket.data.user = {
+      userId: user.user_id,
+      displayName: user.display_name,
+      huddleId: user.huddle_id,
+    };
+    socket.data.callRoom = roomName;
+    socket.join(roomName);
+    socket.to(roomName).emit('call:peer-joined', {
+      peerId: socket.id,
+      user: socket.data.user,
+    });
+    socket.emit('call:joined', { ok: true, selfId: socket.id, peers });
+    if (typeof acknowledge === 'function') {
+      acknowledge({ ok: true, selfId: socket.id, peers });
+    }
+  });
+
+  socket.on('call:signal', (payload = {}) => {
+    const targetId = payload.targetId;
+    if (typeof targetId !== 'string' || !socket.data.callRoom ||
+        !io.sockets.adapter.rooms.get(socket.data.callRoom)?.has(targetId)) return;
+    io.to(targetId).emit('call:signal', {
+      fromId: socket.id,
+      signal: payload.signal,
+    });
+  });
+
+  socket.on('call:leave', () => {
+    if (!socket.data.callRoom) return;
+    socket.to(socket.data.callRoom).emit('call:peer-left', { peerId: socket.id });
+    socket.leave(socket.data.callRoom);
+    socket.data.callRoom = null;
+  });
+
+  socket.on('disconnect', () => {
+    if (socket.data.callRoom) {
+      socket.to(socket.data.callRoom).emit('call:peer-left', { peerId: socket.id });
+    }
+  });
+});
 
 // 0.0.0.0 = accept connections from other devices on the Wi-Fi (your phone)
-app.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, '0.0.0.0', () => {
   console.log(`Huddle backend running on port ${PORT}`);
 });

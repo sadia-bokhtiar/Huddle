@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../models/room.dart';
 import '../services/room_service.dart';
 import '../theme/room_colors.dart';
+import 'room_call_screen.dart';
 import 'room_media_screen.dart';
 
 String _friendlyError(Object error) {
@@ -211,9 +212,7 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
   // ---------- helpers ----------
 
   void _showMessage(String text) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(text)),
-    );
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
   bool _isNearBottom() {
@@ -304,6 +303,15 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'Start video call',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => RoomCallScreen(room: widget.room),
+              ),
+            ),
+            icon: const Icon(Icons.video_call_rounded, color: roomRed),
+          ),
           IconButton(
             tooltip: 'Room members',
             onPressed: _showMembers,
@@ -419,11 +427,7 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
           ),
           child: const Row(
             children: [
-              Icon(
-                Icons.play_circle_outline_rounded,
-                color: roomRed,
-                size: 25,
-              ),
+              Icon(Icons.play_circle_outline_rounded, color: roomRed, size: 25),
               SizedBox(width: 10),
               Expanded(
                 child: Column(
@@ -599,8 +603,9 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
         ),
         margin: const EdgeInsets.only(bottom: 13),
         child: Column(
-          crossAxisAlignment:
-              mine ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+          crossAxisAlignment: mine
+              ? CrossAxisAlignment.end
+              : CrossAxisAlignment.start,
           children: [
             Padding(
               padding: const EdgeInsets.only(left: 4, right: 4, bottom: 5),
@@ -848,7 +853,10 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
                 },
               ),
               ListTile(
-                leading: const Icon(Icons.people_outline_rounded, color: roomRed),
+                leading: const Icon(
+                  Icons.people_outline_rounded,
+                  color: roomRed,
+                ),
                 title: const Text(
                   'View members',
                   style: TextStyle(color: roomText),
@@ -868,9 +876,7 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
   void _openMedia() {
     Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => RoomMediaScreen(room: widget.room),
-      ),
+      MaterialPageRoute(builder: (_) => RoomMediaScreen(room: widget.room)),
     );
   }
 }

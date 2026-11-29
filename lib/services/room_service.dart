@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/room.dart';
@@ -32,6 +33,20 @@ class RoomService {
   static Uri _uri(String path, [Map<String, String>? query]) {
     return Uri.parse('${AuthService.baseUrl}$path')
         .replace(queryParameters: query);
+  }
+
+  static Future<List<Map<String, dynamic>>> fetchIceServers() async {
+    final response = await http.get(
+      _uri('/rtc-config'),
+      headers: await _headers(),
+    );
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      return (data['iceServers'] as List)
+          .map((item) => Map<String, dynamic>.from(item as Map))
+          .toList();
+    }
+    throw _errorFrom(response, 'Could not load call network settings');
   }
 
   // ---------- rooms ----------
@@ -155,5 +170,103 @@ class RoomService {
     }
 
     throw _errorFrom(response, 'Could not add the member');
+  }
+
+  // ---------- room media ----------
+
+  static Future<List<RoomMediaItem>> fetchMedia(int roomId) async {
+    final response = await http.get(
+      _uri('/rooms/$roomId/media'),
+      headers: await _headers(),
+    );
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      return (data['media'] as List)
+          .map((item) => RoomMediaItem.fromJson(item as Map<String, dynamic>))
+          .toList();
+    }
+    throw _errorFrom(response, 'Could not load room media');
+  }
+
+  static Future<RoomMediaItem> uploadMedia(
+    int roomId,
+    PlatformFile file, {
+    String? title,
+  }) async {
+    final headers = await _headers();
+    headers.remove('Content-Type'); // MultipartRequest adds its own boundary.
+    final request = http.MultipartRequest('POST', _uri('/rooms/$roomId/media'))
+      ..headers.addAll(headers)
+      ..fields['title'] = (title?.trim().isNotEmpty ?? false)
+          ? title!.trim()
+          : file.name;
+
+    request.files.add(
+      http.MultipartFile(
+        'file',
+        file.readAsByteStream(),
+        await file.length(),
+        filename: file.name,
+      ),
+    );
+
+    final response = await http.Response.fromStream(await request.send());
+    if (response.statusCode == 201) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      return RoomMediaItem.fromJson(data['media'] as Map<String, dynamic>);
+    }
+    throw _errorFrom(response, 'Could not upload the media');
+  }
+
+  // ---------- shared playback ----------
+
+  static Future<WatchSessionData> startOrResumeWatchSession(
+    int roomId,
+    int mediaId,
+  ) async {
+    final response = await http.post(
+      _uri('/rooms/$roomId/watch-sessions'),
+      headers: await _headers(),
+      body: jsonEncode({'mediaId': mediaId}),
+    );
+    if (response.statusCode == 201) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      return WatchSessionData.fromJson(data['session'] as Map<String, dynamic>);
+    }
+    throw _errorFrom(response, 'Could not start shared playback');
+  }
+
+  static Future<void> savePlaybackState({
+    required int roomId,
+    required int sessionId,
+    required int currentPositionMs,
+    required String playbackStatus,
+  }) async {
+    final response = await http.patch(
+      _uri('/rooms/$roomId/watch-sessions/$sessionId'),
+      headers: await _headers(),
+      body: jsonEncode({
+        'currentPositionMs': currentPositionMs,
+        'playbackStatus': playbackStatus,
+      }),
+    );
+    if (response.statusCode != 200) {
+      throw _errorFrom(response, 'Could not update shared playback');
+    }
+  }
+
+  static Future<void> saveWatchReaction({
+    required int roomId,
+    required int sessionId,
+    required String reactionType,
+  }) async {
+    final response = await http.post(
+      _uri('/rooms/$roomId/watch-sessions/$sessionId/reactions'),
+      headers: await _headers(),
+      body: jsonEncode({'reactionType': reactionType}),
+    );
+    if (response.statusCode != 201) {
+      throw _errorFrom(response, 'Could not save the reaction');
+    }
   }
 }
