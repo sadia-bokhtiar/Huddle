@@ -2,6 +2,10 @@ class Post {
   final int id;
   final String content;
   final String? imageUrl;
+  final String? mediaType;
+  final String? mediaUrl;
+  final String? mediaName;
+  final int mediaSize;
   final DateTime createdAt;
 
   final int authorId;
@@ -17,6 +21,10 @@ class Post {
     required this.id,
     required this.content,
     required this.imageUrl,
+    required this.mediaType,
+    required this.mediaUrl,
+    required this.mediaName,
+    required this.mediaSize,
     required this.createdAt,
     required this.authorId,
     required this.authorHuddleId,
@@ -34,6 +42,10 @@ class Post {
       id: (json['postId'] as num).toInt(),
       content: json['content'] as String,
       imageUrl: json['imageUrl'] as String?,
+      mediaType: json['mediaType'] as String?,
+      mediaUrl: json['mediaUrl'] as String?,
+      mediaName: json['mediaName'] as String?,
+      mediaSize: (json['mediaSize'] as num?)?.toInt() ?? 0,
       createdAt: DateTime.parse(json['createdAt'] as String).toLocal(),
       authorId: (author['userId'] as num).toInt(),
       authorHuddleId: author['huddleId'] as String,

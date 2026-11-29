@@ -67,3 +67,21 @@ CREATE TABLE IF NOT EXISTS watch_reactions (
 -- enabling shared documents and audio attachments too.
 ALTER TABLE media_uploads
   MODIFY COLUMN media_type ENUM('image', 'video', 'file') NOT NULL;
+
+-- Feed photo/video attachments use the same private backend disk storage.
+CREATE TABLE IF NOT EXISTS post_media (
+  post_id INT NOT NULL,
+  uploader_id INT NOT NULL,
+  media_type ENUM('image', 'video') NOT NULL,
+  storage_path VARCHAR(500) NOT NULL,
+  mime_type VARCHAR(100) NOT NULL,
+  original_name VARCHAR(255) NOT NULL,
+  file_size BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (post_id),
+  KEY idx_post_media_uploader (uploader_id),
+  CONSTRAINT fk_post_media_post
+    FOREIGN KEY (post_id) REFERENCES posts(post_id) ON DELETE CASCADE,
+  CONSTRAINT fk_post_media_uploader
+    FOREIGN KEY (uploader_id) REFERENCES users(user_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -1,4 +1,6 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:video_player/video_player.dart';
 
 import '../models/post.dart';
 import '../services/post_service.dart';
@@ -96,13 +98,29 @@ class _FeedSectionState extends State<FeedSection> {
     }
   }
 
-  Future<void> _openComposer() async {
+  Future<void> _openComposer({FileType? mediaType}) async {
+    PlatformFile? attachment;
+    if (mediaType != null) {
+      attachment = await FilePicker.pickFile(type: mediaType);
+      if (attachment == null || !mounted) return;
+      final size = await attachment.length();
+      if (!mounted) return;
+      if (size == null || size <= 0) {
+        _showPostError('Could not read the selected media file.');
+        return;
+      }
+      if (size > 500 * 1024 * 1024) {
+        _showPostError('Post photos and videos are limited to 500 MB.');
+        return;
+      }
+    }
+
     final created = await showModalBottomSheet<Post>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       backgroundColor: Colors.white,
-      builder: (_) => const _ComposerSheet(),
+      builder: (_) => _ComposerSheet(attachment: attachment),
     );
 
     if (created != null && mounted) {
@@ -110,10 +128,10 @@ class _FeedSectionState extends State<FeedSection> {
     }
   }
 
-  void _comingSoon(String feature) {
+  void _showPostError(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('$feature is coming soon to Huddle!'),
+        content: Text(message),
         behavior: SnackBarBehavior.floating,
         backgroundColor: AppColors.ink,
       ),
@@ -227,14 +245,14 @@ class _FeedSectionState extends State<FeedSection> {
                 child: _createAction(
                   Icons.photo_library_outlined,
                   'Photo',
-                  () => _comingSoon('Photo upload'),
+                  () => _openComposer(mediaType: FileType.image),
                 ),
               ),
               Expanded(
                 child: _createAction(
                   Icons.video_library_outlined,
                   'Video',
-                  () => _comingSoon('Video sharing'),
+                  () => _openComposer(mediaType: FileType.video),
                 ),
               ),
               Expanded(
@@ -510,6 +528,10 @@ class _PostCardState extends State<_PostCard> {
               color: AppColors.ink,
             ),
           ),
+          if (post.mediaType != null && post.mediaUrl != null) ...[
+            const SizedBox(height: 12),
+            _PostMedia(post: post),
+          ],
           const SizedBox(height: 14),
           const Divider(height: 1),
           const SizedBox(height: 10),
@@ -558,6 +580,174 @@ class _PostCardState extends State<_PostCard> {
       label: Text('$count'),
       style: TextButton.styleFrom(
         foregroundColor: active ? AppColors.purple : AppColors.muted,
+      ),
+    );
+  }
+}
+
+class _PostMedia extends StatefulWidget {
+  final Post post;
+
+  const _PostMedia({required this.post});
+
+  @override
+  State<_PostMedia> createState() => _PostMediaState();
+}
+
+class _PostMediaState extends State<_PostMedia> {
+  Uri? _mediaUrl;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    PostService.createPostMediaStreamUrl(widget.post.id)
+        .then((url) {
+          if (mounted) setState(() => _mediaUrl = url);
+        })
+        .catchError((Object error) {
+          if (mounted) setState(() => _error = _friendlyError(error));
+        });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_error != null) {
+      return Text(_error!, style: const TextStyle(color: AppColors.muted));
+    }
+    final url = _mediaUrl;
+    if (url == null) {
+      return const SizedBox(
+        height: 170,
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    if (widget.post.mediaType == 'image') {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: Image.network(
+          url.toString(),
+          height: 230,
+          width: double.infinity,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => const SizedBox(
+            height: 170,
+            child: Center(child: Text('Could not load this photo')),
+          ),
+        ),
+      );
+    }
+
+    return InkWell(
+      onTap: () => Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => _PostVideoScreen(
+            title: widget.post.mediaName ?? 'Shared video',
+            mediaUrl: url,
+          ),
+        ),
+      ),
+      borderRadius: BorderRadius.circular(16),
+      child: Container(
+        height: 170,
+        decoration: BoxDecoration(
+          color: AppColors.ink,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.play_circle_fill, color: Colors.white, size: 54),
+              const SizedBox(height: 8),
+              Text(
+                widget.post.mediaName ?? 'Play video',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PostVideoScreen extends StatefulWidget {
+  final String title;
+  final Uri mediaUrl;
+
+  const _PostVideoScreen({required this.title, required this.mediaUrl});
+
+  @override
+  State<_PostVideoScreen> createState() => _PostVideoScreenState();
+}
+
+class _PostVideoScreenState extends State<_PostVideoScreen> {
+  late final VideoPlayerController _controller =
+      VideoPlayerController.networkUrl(widget.mediaUrl);
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller
+        .initialize()
+        .then((_) {
+          if (mounted) setState(() {});
+        })
+        .catchError((Object error) {
+          if (mounted) setState(() => _error = error.toString());
+        });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _togglePlayback() async {
+    if (_controller.value.isPlaying) {
+      await _controller.pause();
+    } else {
+      await _controller.play();
+    }
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.title)),
+      body: Center(
+        child: _error != null
+            ? Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(_error!, textAlign: TextAlign.center),
+              )
+            : !_controller.value.isInitialized
+            ? const CircularProgressIndicator()
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AspectRatio(
+                    aspectRatio: _controller.value.aspectRatio,
+                    child: VideoPlayer(_controller),
+                  ),
+                  IconButton(
+                    onPressed: _togglePlayback,
+                    icon: Icon(
+                      _controller.value.isPlaying
+                          ? Icons.pause_circle_filled
+                          : Icons.play_circle_fill,
+                      size: 48,
+                    ),
+                  ),
+                ],
+              ),
       ),
     );
   }
@@ -729,7 +919,7 @@ class _PostCommentsSheetState extends State<_PostCommentsSheet> {
     return ListView.separated(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
       itemCount: _comments.length,
-      separatorBuilder: (_, __) => const Divider(height: 18),
+      separatorBuilder: (_, _) => const Divider(height: 18),
       itemBuilder: (context, index) {
         final comment = _comments[index];
         return Row(
@@ -771,7 +961,9 @@ class _PostCommentsSheetState extends State<_PostCommentsSheet> {
 // ---------------------------------------------------------------
 
 class _ComposerSheet extends StatefulWidget {
-  const _ComposerSheet();
+  final PlatformFile? attachment;
+
+  const _ComposerSheet({this.attachment});
 
   @override
   State<_ComposerSheet> createState() => _ComposerSheetState();
@@ -793,7 +985,7 @@ class _ComposerSheetState extends State<_ComposerSheet> {
   Future<void> _submit() async {
     final text = _controller.text.trim();
 
-    if (text.isEmpty) {
+    if (text.isEmpty && widget.attachment == null) {
       setState(() => _error = 'Write something to share');
       return;
     }
@@ -805,7 +997,7 @@ class _ComposerSheetState extends State<_ComposerSheet> {
     });
 
     try {
-      final post = await PostService.createPost(text);
+      final post = await PostService.createPost(text, media: widget.attachment);
       if (!mounted) return;
       Navigator.of(context).pop(post);
     } catch (e) {
@@ -837,9 +1029,28 @@ class _ComposerSheetState extends State<_ComposerSheet> {
             ),
           ),
           const SizedBox(height: 14),
+          if (widget.attachment != null) ...[
+            Chip(
+              avatar: Icon(
+                widget.attachment!.name.toLowerCase().endsWith('.mp4') ||
+                        widget.attachment!.name.toLowerCase().endsWith(
+                          '.mov',
+                        ) ||
+                        widget.attachment!.name.toLowerCase().endsWith('.webm')
+                    ? Icons.video_file_outlined
+                    : Icons.image_outlined,
+              ),
+              label: Text(
+                widget.attachment!.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
           TextField(
             controller: _controller,
-            autofocus: true,
+            autofocus: widget.attachment == null,
             minLines: 4,
             maxLines: 8,
             maxLength: _maxLength,

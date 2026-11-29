@@ -31,6 +31,7 @@ if (process.env.TURN_URL && process.env.TURN_USERNAME && process.env.TURN_CREDEN
 }
 
 const roomMediaDirectory = path.join(__dirname, 'uploads', 'room-media');
+const postMediaDirectory = path.join(__dirname, 'uploads', 'post-media');
 const allowedUploadExtensions = new Set([
   '.mp4', '.webm', '.mov',
   '.jpg', '.jpeg', '.png', '.webp', '.gif',
@@ -39,6 +40,9 @@ const allowedUploadExtensions = new Set([
 ]);
 const videoExtensions = new Set(['.mp4', '.webm', '.mov']);
 const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+const postMediaExtensions = new Set([
+  '.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.webm', '.mov',
+]);
 const maxRoomFileSize = 500 * 1024 * 1024;
 const maxDocumentSize = 100 * 1024 * 1024;
 const uploadRoomMedia = multer({
@@ -66,6 +70,28 @@ const uploadRoomMedia = multer({
     callback(null, true);
   },
 }).single('file');
+const uploadPostMedia = multer({
+  storage: multer.diskStorage({
+    destination(_req, _file, callback) {
+      fs.mkdir(postMediaDirectory, { recursive: true }, (err) =>
+        callback(err, postMediaDirectory)
+      );
+    },
+    filename(_req, file, callback) {
+      const extension = path.extname(file.originalname).toLowerCase().slice(0, 12);
+      callback(null, `${randomUUID()}${extension}`);
+    },
+  }),
+  limits: { fileSize: maxRoomFileSize, files: 1 },
+  fileFilter(_req, file, callback) {
+    if (!postMediaExtensions.has(path.extname(file.originalname).toLowerCase())) {
+      const error = new Error('Choose a JPG, PNG, WebP, GIF, MP4, WebM or MOV file');
+      error.statusCode = 415;
+      return callback(error);
+    }
+    callback(null, true);
+  },
+}).single('file');
 
 function parseRoomId(value) {
   const roomId = Number(value);
@@ -75,6 +101,12 @@ function parseRoomId(value) {
 function runMediaUpload(req, res) {
   return new Promise((resolve, reject) => {
     uploadRoomMedia(req, res, (error) => error ? reject(error) : resolve());
+  });
+}
+
+function runPostMediaUpload(req, res) {
+  return new Promise((resolve, reject) => {
+    uploadPostMedia(req, res, (error) => error ? reject(error) : resolve());
   });
 }
 
@@ -508,6 +540,12 @@ app.get('/check-huddle-id/:huddleId', async (req, res) => {
 // the current user's own reaction. First "?" = current user id.
 const POST_SELECT = `
   SELECT p.post_id, p.content, p.image_url, p.created_at,
+         pm.media_type AS media_type,
+         CASE WHEN pm.post_id IS NULL THEN p.image_url
+              ELSE CONCAT('/posts/', p.post_id, '/media/file')
+          END AS media_url,
+         pm.original_name AS media_original_name,
+         pm.file_size AS media_file_size,
          u.user_id AS author_id, u.huddle_id, u.display_name,
          (SELECT COUNT(*) FROM reactions r
             WHERE r.post_id = p.post_id AND r.type = 'like')    AS like_count,
@@ -518,13 +556,18 @@ const POST_SELECT = `
          (SELECT r.type FROM reactions r
             WHERE r.post_id = p.post_id AND r.user_id = ?)      AS my_reaction
   FROM posts p
-  JOIN users u ON u.user_id = p.user_id`;
+  JOIN users u ON u.user_id = p.user_id
+  LEFT JOIN post_media pm ON pm.post_id = p.post_id`;
 
 function shapePost(row) {
   return {
     postId: row.post_id,
     content: row.content,
     imageUrl: row.image_url,
+    mediaType: row.media_type,
+    mediaUrl: row.media_url,
+    mediaName: row.media_original_name,
+    mediaSize: row.media_file_size == null ? 0 : Number(row.media_file_size),
     createdAt: row.created_at,
     author: {
       userId: row.author_id,
@@ -566,6 +609,77 @@ app.post('/posts', auth, async (req, res) => {
   }
 });
 
+// Create a feed post with an uploaded image or video attachment.
+app.post('/posts/with-media', auth, async (req, res) => {
+  let connection;
+  let postMediaPath;
+  try {
+    try {
+      await runPostMediaUpload(req, res);
+    } catch (uploadError) {
+      const status = uploadError.code === 'LIMIT_FILE_SIZE'
+        ? 413
+        : (uploadError.statusCode || 500);
+      return res.status(status).json({
+        error: status === 413
+          ? 'Post media is too large (maximum 500 MB)'
+          : uploadError.message,
+      });
+    }
+    if (!req.file) return res.status(400).json({ error: 'Choose a photo or video' });
+
+    const raw = req.body?.content;
+    const content = typeof raw === 'string' ? raw.trim() : '';
+    if (content.length > 1000) {
+      await fs.promises.unlink(path.join(postMediaDirectory, req.file.filename))
+        .catch(() => {});
+      return res.status(400).json({ error: 'Post is too long (max 1000 characters)' });
+    }
+
+    const extension = path.extname(req.file.originalname).toLowerCase();
+    const mediaType = videoExtensions.has(extension) ? 'video' : 'image';
+    postMediaPath = req.file.filename;
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [postResult] = await connection.query(
+      'INSERT INTO posts (user_id, content) VALUES (?, ?)',
+      [req.userId, content]
+    );
+    const postId = postResult.insertId;
+    await connection.query(
+      `INSERT INTO post_media
+        (post_id, uploader_id, media_type, storage_path, mime_type,
+         original_name, file_size)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        postId,
+        req.userId,
+        mediaType,
+        postMediaPath,
+        req.file.mimetype,
+        req.file.originalname.slice(0, 255),
+        req.file.size,
+      ]
+    );
+    const [rows] = await connection.query(`${POST_SELECT} WHERE p.post_id = ?`, [
+      req.userId,
+      postId,
+    ]);
+    await connection.commit();
+    res.status(201).json({ post: shapePost(rows[0]) });
+  } catch (err) {
+    if (connection) await connection.rollback();
+    if (postMediaPath) {
+      await fs.promises.unlink(path.join(postMediaDirectory, postMediaPath))
+        .catch(() => {});
+    }
+    console.error('Create post with media error:', err);
+    res.status(500).json({ error: 'Could not save the post media' });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
 // Public feed, newest first, cursor pagination:
 //   GET /posts?limit=10            -> first page
 //   GET /posts?limit=10&before=42  -> posts older than post 42
@@ -597,6 +711,67 @@ app.get('/posts', auth, async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Server error' });
+  }
+});
+
+app.post('/posts/:postId/media/stream-token', auth, async (req, res) => {
+  const postId = Number(req.params.postId);
+  if (!Number.isInteger(postId) || postId <= 0) {
+    return res.status(400).json({ error: 'Invalid post ID' });
+  }
+  try {
+    const [rows] = await pool.query(
+      `SELECT post_id FROM post_media WHERE post_id = ? LIMIT 1`,
+      [postId]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Post media not found' });
+    const streamToken = jwt.sign(
+      { userId: req.userId, postId, postMediaStream: true },
+      mediaStreamSecret,
+      { expiresIn: '6h' }
+    );
+    res.json({ streamToken });
+  } catch (err) {
+    console.error('Create post media stream token error:', err);
+    res.status(500).json({ error: 'Could not prepare post media for playback' });
+  }
+});
+
+app.get('/posts/:postId/media/file', (req, res, next) => {
+  const streamToken = req.query.streamToken;
+  if (typeof streamToken !== 'string') return auth(req, res, next);
+  try {
+    const claims = jwt.verify(streamToken, mediaStreamSecret);
+    if (claims.postMediaStream !== true ||
+        Number(claims.postId) !== Number(req.params.postId)) {
+      return res.status(401).json({ error: 'Invalid post media stream token' });
+    }
+    req.userId = claims.userId;
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Expired or invalid post media stream token' });
+  }
+}, async (req, res) => {
+  const postId = Number(req.params.postId);
+  if (!Number.isInteger(postId) || postId <= 0) {
+    return res.status(400).json({ error: 'Invalid post ID' });
+  }
+  try {
+    const [rows] = await pool.query(
+      `SELECT storage_path, mime_type
+         FROM post_media WHERE post_id = ? LIMIT 1`,
+      [postId]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Post media not found' });
+    const filePath = path.join(postMediaDirectory, path.basename(rows[0].storage_path));
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Post media file is missing from the server' });
+    }
+    res.type(rows[0].mime_type);
+    res.sendFile(filePath);
+  } catch (err) {
+    console.error('Stream post media error:', err);
+    res.status(500).json({ error: 'Could not open the post media' });
   }
 });
 

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/post.dart';
@@ -29,7 +30,40 @@ class PostService {
     }
   }
 
-  static Future<Post> createPost(String content) async {
+  static Future<Post> createPost(String content, {PlatformFile? media}) async {
+    if (media != null) {
+      final fileLength = await media.length();
+      if (fileLength == null || fileLength <= 0) {
+        throw Exception('Could not read the selected media file');
+      }
+      final headers = await _headers();
+      headers.remove('Content-Type');
+      final request =
+          http.MultipartRequest(
+              'POST',
+              Uri.parse('${AuthService.baseUrl}/posts/with-media'),
+            )
+            ..headers.addAll(headers)
+            ..fields['content'] = content;
+      request.files.add(
+        http.MultipartFile(
+          'file',
+          media.readAsByteStream(),
+          fileLength,
+          filename: media.name,
+        ),
+      );
+
+      final response = await http.Response.fromStream(
+        await request.send().timeout(const Duration(minutes: 10)),
+      );
+      if (response.statusCode == 201) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        return Post.fromJson(data['post'] as Map<String, dynamic>);
+      }
+      throw _errorFrom(response, 'Could not create the post');
+    }
+
     final response = await http.post(
       Uri.parse('${AuthService.baseUrl}/posts'),
       headers: await _headers(),
@@ -68,6 +102,20 @@ class PostService {
     }
 
     throw _errorFrom(response, 'Could not load the feed');
+  }
+
+  static Future<Uri> createPostMediaStreamUrl(int postId) async {
+    final response = await http.post(
+      Uri.parse('${AuthService.baseUrl}/posts/$postId/media/stream-token'),
+      headers: await _headers(),
+    );
+    if (response.statusCode != 200) {
+      throw _errorFrom(response, 'Could not prepare this post media');
+    }
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    return Uri.parse(
+      '${AuthService.baseUrl}/posts/$postId/media/file',
+    ).replace(queryParameters: {'streamToken': data['streamToken'] as String});
   }
 
   static Future<Map<String, dynamic>> reactToPost(
