@@ -1,4 +1,4 @@
-
+import 'dart:io';
 import 'dart:convert';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -23,7 +23,9 @@ class AuthService {
   // Chrome / Windows desktop: localhost
   // Android emulator: http://10.0.2.2:3000
   // Real phone: your PC's Wi-Fi IP
-  static const String baseUrl = 'http://192.168.0.106:3000';
+ static final String baseUrl = Platform.isWindows
+    ? 'http://localhost:3000'
+    : 'http://192.168.0.104:3000';
 
   static const storage = FlutterSecureStorage();
   static const _tokenKey = 'auth_token';
