@@ -307,6 +307,7 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
             tooltip: 'Start video call',
             onPressed: () => Navigator.of(context).push(
               MaterialPageRoute(
+                settings: const RouteSettings(name: RoomCallScreen.routeName),
                 builder: (_) => RoomCallScreen(room: widget.room),
               ),
             ),

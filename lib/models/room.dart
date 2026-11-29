@@ -108,6 +108,7 @@ class RoomMediaItem {
   final String sourceType;
   final String fileUrl;
   final String originalName;
+  final int fileSize;
   final String uploaderName;
   final String uploaderHuddleId;
   final DateTime createdAt;
@@ -119,12 +120,15 @@ class RoomMediaItem {
     required this.sourceType,
     required this.fileUrl,
     required this.originalName,
+    required this.fileSize,
     required this.uploaderName,
     required this.uploaderHuddleId,
     required this.createdAt,
   });
 
   bool get isVideo => mediaType == 'video';
+  bool get isImage => mediaType == 'image';
+  bool get isFile => mediaType == 'file';
 
   factory RoomMediaItem.fromJson(Map<String, dynamic> json) {
     final uploader = json['uploader'] as Map<String, dynamic>? ?? const {};
@@ -135,6 +139,7 @@ class RoomMediaItem {
       sourceType: json['sourceType'] as String? ?? 'upload',
       fileUrl: json['fileUrl'] as String? ?? '',
       originalName: json['originalName'] as String? ?? '',
+      fileSize: (json['fileSize'] as num?)?.toInt() ?? 0,
       uploaderName: uploader['displayName'] as String? ?? '',
       uploaderHuddleId: uploader['huddleId'] as String? ?? '',
       createdAt:

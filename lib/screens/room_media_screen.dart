@@ -18,8 +18,13 @@ String _mediaError(Object error) {
 
 class RoomMediaScreen extends StatefulWidget {
   final RoomData room;
+  final bool callInBackground;
 
-  const RoomMediaScreen({super.key, required this.room});
+  const RoomMediaScreen({
+    super.key,
+    required this.room,
+    this.callInBackground = false,
+  });
 
   @override
   State<RoomMediaScreen> createState() => _RoomMediaScreenState();
@@ -58,8 +63,14 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
     }
   }
 
-  Future<void> _pickAndUpload(FileType type) async {
-    final file = await FilePicker.pickFile(type: type);
+  Future<void> _pickAndUpload(
+    FileType type, {
+    List<String>? allowedExtensions,
+  }) async {
+    final file = await FilePicker.pickFile(
+      type: type,
+      allowedExtensions: allowedExtensions,
+    );
     if (file == null || !mounted) return;
     int? size;
     try {
@@ -72,7 +83,14 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
       _showMessage('Could not read the selected file size. Try another file.');
       return;
     }
-    if (size > 500 * 1024 * 1024) {
+    final limit = type == FileType.custom
+        ? 100 * 1024 * 1024
+        : 500 * 1024 * 1024;
+    if (size > limit) {
+      if (type == FileType.custom) {
+        _showMessage('Room documents and audio files are limited to 100 MB.');
+        return;
+      }
       _showMessage('The file is larger than the 500 MB upload limit.');
       return;
     }
@@ -146,6 +164,41 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
                 _pickAndUpload(FileType.image);
               },
             ),
+            ListTile(
+              leading: const Icon(Icons.attach_file_rounded, color: roomRed),
+              title: const Text(
+                'Upload a file',
+                style: TextStyle(color: roomText),
+              ),
+              subtitle: const Text(
+                'PDF, Office, text, ZIP or audio · up to 100 MB',
+                style: TextStyle(color: roomMuted),
+              ),
+              onTap: () {
+                Navigator.pop(sheetContext);
+                _pickAndUpload(
+                  FileType.custom,
+                  allowedExtensions: const [
+                    'pdf',
+                    'doc',
+                    'docx',
+                    'ppt',
+                    'pptx',
+                    'xls',
+                    'xlsx',
+                    'csv',
+                    'txt',
+                    'md',
+                    'zip',
+                    'mp3',
+                    'wav',
+                    'm4a',
+                    'aac',
+                    'ogg',
+                  ],
+                );
+              },
+            ),
             const SizedBox(height: 12),
           ],
         ),
@@ -161,7 +214,10 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
 
   void _openCall() {
     Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => RoomCallScreen(room: widget.room)),
+      MaterialPageRoute(
+        settings: const RouteSettings(name: RoomCallScreen.routeName),
+        builder: (_) => RoomCallScreen(room: widget.room),
+      ),
     );
   }
 
@@ -174,11 +230,12 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
         foregroundColor: roomText,
         title: const Text('Room Media'),
         actions: [
-          IconButton(
-            tooltip: 'Start room video call',
-            onPressed: _openCall,
-            icon: const Icon(Icons.video_call_rounded, color: roomRed),
-          ),
+          if (!widget.callInBackground)
+            IconButton(
+              tooltip: 'Start room video call',
+              onPressed: _openCall,
+              icon: const Icon(Icons.video_call_rounded, color: roomRed),
+            ),
           IconButton(
             tooltip: 'Upload media',
             onPressed: _uploading ? null : _showUploadOptions,
@@ -211,6 +268,7 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
                 ],
               ),
             ),
+            if (widget.callInBackground) _callInBackgroundBanner(),
             if (_uploading)
               const LinearProgressIndicator(color: roomRed, minHeight: 2),
             Expanded(child: _buildBody()),
@@ -295,6 +353,33 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
     );
   }
 
+  Widget _callInBackgroundBanner() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      child: Material(
+        color: roomSurface,
+        borderRadius: BorderRadius.circular(14),
+        child: ListTile(
+          dense: true,
+          leading: const Icon(Icons.call_rounded, color: roomRed),
+          title: const Text(
+            'Your room call is still connected',
+            style: TextStyle(color: roomText, fontWeight: FontWeight.w700),
+          ),
+          trailing: TextButton(
+            onPressed: _returnToCall,
+            child: const Text('Return to call'),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _returnToCall() {
+    Navigator.of(context)
+        .popUntil((route) => route.settings.name == RoomCallScreen.routeName);
+  }
+
   Widget _mediaCard(RoomMediaItem item) {
     return Card(
       color: roomSurface,
@@ -310,7 +395,11 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
             borderRadius: BorderRadius.circular(14),
           ),
           child: Icon(
-            item.isVideo ? Icons.play_arrow_rounded : Icons.image_rounded,
+            item.isVideo
+                ? Icons.play_arrow_rounded
+                : item.isImage
+                ? Icons.image_rounded
+                : Icons.attach_file_rounded,
             color: roomRed,
             size: 30,
           ),
@@ -322,11 +411,15 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
           style: const TextStyle(color: roomText, fontWeight: FontWeight.w700),
         ),
         subtitle: Text(
-          '${item.isVideo ? 'VIDEO' : 'PHOTO'} · ${item.uploaderName.isEmpty ? 'Room member' : item.uploaderName}',
+          '${item.isVideo
+              ? 'VIDEO'
+              : item.isImage
+              ? 'PHOTO'
+              : 'FILE'} · ${item.uploaderName.isEmpty ? 'Room member' : item.uploaderName}',
           style: const TextStyle(color: roomMuted, fontSize: 11),
         ),
         trailing: Icon(
-          item.isVideo
+          item.isVideo || item.isFile
               ? Icons.open_in_full_rounded
               : Icons.chevron_right_rounded,
           color: roomRed,
@@ -340,9 +433,17 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
     if (item.isVideo) {
       Navigator.of(context).push(
         MaterialPageRoute(
-          builder: (_) => RoomWatchScreen(room: widget.room, media: item),
+          builder: (_) => RoomWatchScreen(
+            room: widget.room,
+            media: item,
+            callInBackground: widget.callInBackground,
+          ),
         ),
       );
+      return;
+    }
+    if (item.isFile) {
+      _downloadFile(item);
       return;
     }
     Navigator.of(context).push(
@@ -350,6 +451,26 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
         builder: (_) => _RoomPhotoScreen(room: widget.room, media: item),
       ),
     );
+  }
+
+  Future<void> _downloadFile(RoomMediaItem item) async {
+    if (item.fileSize > 100 * 1024 * 1024) {
+      _showMessage('This file is too large to save on this device.');
+      return;
+    }
+    try {
+      final bytes = await RoomService.downloadMediaFile(
+        widget.room.id,
+        item.fileUrl,
+      );
+      final saved = await FilePicker.saveFile(
+        fileName: item.originalName.isEmpty ? item.title : item.originalName,
+        bytes: bytes,
+      );
+      if (saved != null) _showMessage('Saved ${item.title}.');
+    } catch (error) {
+      _showMessage(_mediaError(error));
+    }
   }
 }
 
@@ -364,19 +485,27 @@ class _RoomPhotoScreen extends StatefulWidget {
 }
 
 class _RoomPhotoScreenState extends State<_RoomPhotoScreen> {
-  String? _token;
+  Uri? _streamUrl;
+  String? _error;
 
   @override
   void initState() {
     super.initState();
-    AuthService.getToken().then((token) {
-      if (mounted) setState(() => _token = token);
-    });
+    RoomService.createMediaStreamUrl(
+          widget.room.id,
+          widget.media.id,
+          widget.media.fileUrl,
+        )
+        .then((url) {
+          if (mounted) setState(() => _streamUrl = url);
+        })
+        .catchError((Object error) {
+          if (mounted) setState(() => _error = _mediaError(error));
+        });
   }
 
   @override
   Widget build(BuildContext context) {
-    final token = _token;
     return Scaffold(
       backgroundColor: roomBlack,
       appBar: AppBar(
@@ -384,13 +513,20 @@ class _RoomPhotoScreenState extends State<_RoomPhotoScreen> {
         foregroundColor: roomText,
         title: Text(widget.media.title),
       ),
-      body: token == null
+      body: _error != null
+          ? Center(
+              child: Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: roomMuted),
+              ),
+            )
+          : _streamUrl == null
           ? const Center(child: CircularProgressIndicator(color: roomRed))
           : Center(
               child: InteractiveViewer(
                 child: Image.network(
-                  '${AuthService.baseUrl}${widget.media.fileUrl}',
-                  headers: {'Authorization': 'Bearer $token'},
+                  _streamUrl.toString(),
                   errorBuilder: (_, __, ___) => const Text(
                     'Could not load this room photo',
                     style: TextStyle(color: roomMuted),
@@ -407,8 +543,14 @@ class _RoomPhotoScreenState extends State<_RoomPhotoScreen> {
 class RoomWatchScreen extends StatefulWidget {
   final RoomData room;
   final RoomMediaItem media;
+  final bool callInBackground;
 
-  const RoomWatchScreen({super.key, required this.room, required this.media});
+  const RoomWatchScreen({
+    super.key,
+    required this.room,
+    required this.media,
+    this.callInBackground = false,
+  });
 
   @override
   State<RoomWatchScreen> createState() => _RoomWatchScreenState();
@@ -443,7 +585,11 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
       final currentUser = await AuthService.currentUser();
       final userId = int.tryParse(currentUser?['userId']?.toString() ?? '');
       _canControl = widget.room.isHost || session.startedBy == userId;
-      final url = Uri.parse('${AuthService.baseUrl}${widget.media.fileUrl}');
+      final url = await RoomService.createMediaStreamUrl(
+        widget.room.id,
+        widget.media.id,
+        widget.media.fileUrl,
+      );
       final player = VideoPlayerController.networkUrl(
         url,
         httpHeaders: {'Authorization': 'Bearer $token'},
@@ -624,15 +770,17 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
-          IconButton(
-            tooltip: 'Open room video call',
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => RoomCallScreen(room: widget.room),
+          if (!widget.callInBackground)
+            IconButton(
+              tooltip: 'Open room video call',
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  settings: const RouteSettings(name: RoomCallScreen.routeName),
+                  builder: (_) => RoomCallScreen(room: widget.room),
+                ),
               ),
+              icon: const Icon(Icons.video_call_rounded, color: roomRed),
             ),
-            icon: const Icon(Icons.video_call_rounded, color: roomRed),
-          ),
         ],
       ),
       body: SafeArea(
@@ -651,6 +799,7 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
               )
             : Column(
                 children: [
+                  if (widget.callInBackground) _callInBackgroundBanner(),
                   Expanded(
                     child: Center(
                       child: AspectRatio(
@@ -686,6 +835,30 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
                   ),
                 ],
               ),
+      ),
+    );
+  }
+
+  Widget _callInBackgroundBanner() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+      child: Material(
+        color: roomSurface,
+        borderRadius: BorderRadius.circular(14),
+        child: ListTile(
+          dense: true,
+          leading: const Icon(Icons.call_rounded, color: roomRed),
+          title: const Text(
+            'Watching together · call connected',
+            style: TextStyle(color: roomText, fontWeight: FontWeight.w700),
+          ),
+          trailing: TextButton(
+            onPressed: () => Navigator.of(context).popUntil(
+              (route) => route.settings.name == RoomCallScreen.routeName,
+            ),
+            child: const Text('Return to call'),
+          ),
+        ),
       ),
     );
   }

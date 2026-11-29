@@ -33,6 +33,9 @@ migrate_working_dir/
 /build/
 /coverage/
 
+# User uploaded room media stays on the backend machine and is not committed.
+/backend/uploads/
+
 # Symbolication related
 app.*.symbols
 

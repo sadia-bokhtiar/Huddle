@@ -89,9 +89,8 @@ class _FeedSectionState extends State<FeedSection> {
       });
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(_friendlyError(e))),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(_friendlyError(e))));
     } finally {
       if (mounted) setState(() => _loadingMore = false);
     }
@@ -170,8 +169,9 @@ class _FeedSectionState extends State<FeedSection> {
   }
 
   Widget _buildCreateCard() {
-    final initial =
-        widget.userName.isNotEmpty ? widget.userName[0].toUpperCase() : 'H';
+    final initial = widget.userName.isNotEmpty
+        ? widget.userName[0].toUpperCase()
+        : 'H';
 
     return Container(
       padding: const EdgeInsets.all(17),
@@ -398,13 +398,57 @@ class _FeedSectionState extends State<FeedSection> {
 // One post in the feed
 // ---------------------------------------------------------------
 
-class _PostCard extends StatelessWidget {
+class _PostCard extends StatefulWidget {
   final Post post;
 
   const _PostCard({required this.post});
 
   @override
+  State<_PostCard> createState() => _PostCardState();
+}
+
+class _PostCardState extends State<_PostCard> {
+  bool _reacting = false;
+
+  Future<void> _react(String type) async {
+    if (_reacting) return;
+    setState(() => _reacting = true);
+    try {
+      final result = await PostService.reactToPost(widget.post.id, type);
+      if (!mounted) return;
+      setState(() {
+        widget.post.likeCount = (result['likeCount'] as num).toInt();
+        widget.post.dislikeCount = (result['dislikeCount'] as num).toInt();
+        widget.post.myReaction = result['myReaction'] as String?;
+        _reacting = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _reacting = false);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(_friendlyError(error))));
+    }
+  }
+
+  Future<void> _openComments() async {
+    final count = await showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      backgroundColor: Colors.white,
+      builder: (_) => _PostCommentsSheet(
+        postId: widget.post.id,
+        initialCount: widget.post.commentCount,
+      ),
+    );
+    if (count != null && mounted) {
+      setState(() => widget.post.commentCount = count);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final post = widget.post;
     final initial = post.authorName.isNotEmpty
         ? post.authorName[0].toUpperCase()
         : 'H';
@@ -471,11 +515,30 @@ class _PostCard extends StatelessWidget {
           const SizedBox(height: 10),
           Row(
             children: [
-              _count(Icons.thumb_up_alt_outlined, post.likeCount),
-              const SizedBox(width: 20),
-              _count(Icons.thumb_down_alt_outlined, post.dislikeCount),
-              const SizedBox(width: 20),
-              _count(Icons.chat_bubble_outline_rounded, post.commentCount),
+              Expanded(
+                child: _reactionButton(
+                  type: 'like',
+                  icon: Icons.thumb_up_alt_outlined,
+                  count: post.likeCount,
+                  active: post.myReaction == 'like',
+                ),
+              ),
+              Expanded(
+                child: _reactionButton(
+                  type: 'dislike',
+                  icon: Icons.thumb_down_alt_outlined,
+                  count: post.dislikeCount,
+                  active: post.myReaction == 'dislike',
+                ),
+              ),
+              Expanded(
+                child: TextButton.icon(
+                  onPressed: _openComments,
+                  icon: const Icon(Icons.chat_bubble_outline_rounded, size: 18),
+                  label: Text('${post.commentCount}'),
+                  style: TextButton.styleFrom(foregroundColor: AppColors.muted),
+                ),
+              ),
             ],
           ),
         ],
@@ -483,16 +546,222 @@ class _PostCard extends StatelessWidget {
     );
   }
 
-  Widget _count(IconData icon, int value) {
-    return Row(
-      children: [
-        Icon(icon, size: 18, color: AppColors.muted),
-        const SizedBox(width: 5),
-        Text(
-          '$value',
-          style: const TextStyle(fontSize: 12, color: AppColors.muted),
+  Widget _reactionButton({
+    required String type,
+    required IconData icon,
+    required int count,
+    required bool active,
+  }) {
+    return TextButton.icon(
+      onPressed: _reacting ? null : () => _react(type),
+      icon: Icon(icon, size: 18),
+      label: Text('$count'),
+      style: TextButton.styleFrom(
+        foregroundColor: active ? AppColors.purple : AppColors.muted,
+      ),
+    );
+  }
+}
+
+class _PostCommentsSheet extends StatefulWidget {
+  final int postId;
+  final int initialCount;
+
+  const _PostCommentsSheet({required this.postId, required this.initialCount});
+
+  @override
+  State<_PostCommentsSheet> createState() => _PostCommentsSheetState();
+}
+
+class _PostCommentsSheetState extends State<_PostCommentsSheet> {
+  final _controller = TextEditingController();
+  final List<PostComment> _comments = [];
+  bool _loading = true;
+  bool _posting = false;
+  int _newComments = 0;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadComments();
+  }
+
+  Future<void> _loadComments() async {
+    try {
+      final comments = await PostService.fetchComments(widget.postId);
+      if (!mounted) return;
+      setState(() {
+        _comments
+          ..clear()
+          ..addAll(comments);
+        _loading = false;
+        _error = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = _friendlyError(error);
+      });
+    }
+  }
+
+  Future<void> _submit() async {
+    final content = _controller.text.trim();
+    if (content.isEmpty || _posting) return;
+    if (content.length > 500) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Comments can be up to 500 characters.')),
+      );
+      return;
+    }
+    setState(() => _posting = true);
+    try {
+      final comment = await PostService.addComment(widget.postId, content);
+      if (!mounted) return;
+      setState(() {
+        _comments.add(comment);
+        _newComments++;
+        _posting = false;
+      });
+      _controller.clear();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _posting = false);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(_friendlyError(error))));
+    }
+  }
+
+  void _close() =>
+      Navigator.of(context).pop(widget.initialCount + _newComments);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final availableHeight =
+        MediaQuery.sizeOf(context).height -
+        MediaQuery.viewInsetsOf(context).bottom;
+    return SizedBox(
+      height: availableHeight * 0.88,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 12, 12),
+            child: Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Comments',
+                    style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800),
+                  ),
+                ),
+                IconButton(onPressed: _close, icon: const Icon(Icons.close)),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(child: _buildComments()),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _controller,
+                      maxLength: 500,
+                      minLines: 1,
+                      maxLines: 4,
+                      decoration: const InputDecoration(
+                        hintText: 'Write a comment…',
+                        border: OutlineInputBorder(),
+                        counterText: '',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton.filled(
+                    onPressed: _posting ? null : _submit,
+                    icon: _posting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.send_rounded),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildComments() {
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (_error != null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(_error!, textAlign: TextAlign.center),
+            TextButton(onPressed: _loadComments, child: const Text('Retry')),
+          ],
         ),
-      ],
+      );
+    }
+    if (_comments.isEmpty) {
+      return const Center(
+        child: Text('No comments yet. Start the conversation.'),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+      itemCount: _comments.length,
+      separatorBuilder: (_, __) => const Divider(height: 18),
+      itemBuilder: (context, index) {
+        final comment = _comments[index];
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            CircleAvatar(
+              radius: 17,
+              backgroundColor: AppColors.lavender,
+              child: Text(
+                comment.authorName.isEmpty
+                    ? 'H'
+                    : comment.authorName[0].toUpperCase(),
+                style: const TextStyle(color: AppColors.purple),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    comment.authorName,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(comment.content),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }

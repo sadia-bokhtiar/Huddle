@@ -3,7 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
-const { randomInt, randomUUID } = require('crypto');
+const { randomInt, randomUUID, createHmac } = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
@@ -15,6 +15,9 @@ const { sendVerificationCode } = require('./mailer');
 const app = express();
 app.use(cors());
 app.use(express.json());
+const mediaStreamSecret = createHmac('sha256', process.env.JWT_SECRET || '')
+  .update('huddle-room-media-stream')
+  .digest('hex');
 
 const rtcIceServers = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -28,14 +31,16 @@ if (process.env.TURN_URL && process.env.TURN_USERNAME && process.env.TURN_CREDEN
 }
 
 const roomMediaDirectory = path.join(__dirname, 'uploads', 'room-media');
-const allowedMediaTypes = new Set([
-  'video/mp4',
-  'video/webm',
-  'video/quicktime',
-  'image/jpeg',
-  'image/png',
-  'image/webp',
+const allowedUploadExtensions = new Set([
+  '.mp4', '.webm', '.mov',
+  '.jpg', '.jpeg', '.png', '.webp', '.gif',
+  '.pdf', '.doc', '.docx', '.ppt', '.pptx', '.xls', '.xlsx',
+  '.csv', '.txt', '.md', '.zip', '.mp3', '.wav', '.m4a', '.aac', '.ogg',
 ]);
+const videoExtensions = new Set(['.mp4', '.webm', '.mov']);
+const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+const maxRoomFileSize = 500 * 1024 * 1024;
+const maxDocumentSize = 100 * 1024 * 1024;
 const uploadRoomMedia = multer({
   storage: multer.diskStorage({
     destination(_req, _file, callback) {
@@ -48,10 +53,13 @@ const uploadRoomMedia = multer({
       callback(null, `${randomUUID()}${extension}`);
     },
   }),
-  limits: { fileSize: 500 * 1024 * 1024, files: 1 },
+  limits: { fileSize: maxRoomFileSize, files: 1 },
   fileFilter(_req, file, callback) {
-    if (!allowedMediaTypes.has(file.mimetype)) {
-      const error = new Error('Upload an MP4, WebM, MOV, JPG, PNG or WebP file');
+    const extension = path.extname(file.originalname).toLowerCase();
+    if (!allowedUploadExtensions.has(extension)) {
+      const error = new Error(
+        'Choose a video, photo, audio clip, PDF, Office document, text file or ZIP archive'
+      );
       error.statusCode = 415;
       return callback(error);
     }
@@ -592,6 +600,160 @@ app.get('/posts', auth, async (req, res) => {
   }
 });
 
+// Toggle a like/dislike for the current user. The reactions table uses
+// (post_id, user_id) as its primary key, so one reaction per person is stored.
+app.post('/posts/:postId/reactions', auth, async (req, res) => {
+  const postId = Number(req.params.postId);
+  const reactionType = req.body?.type;
+  if (!Number.isInteger(postId) || postId <= 0 ||
+      !['like', 'dislike'].includes(reactionType)) {
+    return res.status(400).json({ error: 'Choose a valid reaction' });
+  }
+
+  let connection;
+  try {
+    const [posts] = await pool.query(
+      'SELECT post_id FROM posts WHERE post_id = ? LIMIT 1',
+      [postId]
+    );
+    if (posts.length === 0) return res.status(404).json({ error: 'Post not found' });
+
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [existing] = await connection.query(
+      'SELECT type FROM reactions WHERE post_id = ? AND user_id = ? FOR UPDATE',
+      [postId, req.userId]
+    );
+
+    let myReaction = reactionType;
+    if (existing.length && existing[0].type === reactionType) {
+      await connection.query(
+        'DELETE FROM reactions WHERE post_id = ? AND user_id = ?',
+        [postId, req.userId]
+      );
+      myReaction = null;
+    } else if (existing.length) {
+      await connection.query(
+        'UPDATE reactions SET type = ? WHERE post_id = ? AND user_id = ?',
+        [reactionType, postId, req.userId]
+      );
+    } else {
+      await connection.query(
+        'INSERT INTO reactions (post_id, user_id, type) VALUES (?, ?, ?)',
+        [postId, req.userId, reactionType]
+      );
+    }
+
+    const [counts] = await connection.query(
+      `SELECT
+         SUM(type = 'like') AS like_count,
+         SUM(type = 'dislike') AS dislike_count
+       FROM reactions WHERE post_id = ?`,
+      [postId]
+    );
+    await connection.commit();
+    res.json({
+      postId,
+      likeCount: Number(counts[0].like_count || 0),
+      dislikeCount: Number(counts[0].dislike_count || 0),
+      myReaction,
+    });
+  } catch (err) {
+    if (connection) await connection.rollback();
+    console.error('Post reaction error:', err);
+    res.status(500).json({ error: 'Could not save your reaction' });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+// Load and create comments on a feed post.
+app.get('/posts/:postId/comments', auth, async (req, res) => {
+  const postId = Number(req.params.postId);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 100);
+  if (!Number.isInteger(postId) || postId <= 0) {
+    return res.status(400).json({ error: 'Invalid post ID' });
+  }
+
+  try {
+    const [rows] = await pool.query(
+      `SELECT c.comment_id, c.content, c.created_at,
+              u.user_id, u.display_name, u.huddle_id
+         FROM comments c
+         JOIN users u ON u.user_id = c.user_id
+        WHERE c.post_id = ?
+        ORDER BY c.comment_id ASC LIMIT ?`,
+      [postId, limit]
+    );
+    res.json({
+      comments: rows.map((row) => ({
+        commentId: row.comment_id,
+        content: row.content,
+        createdAt: row.created_at,
+        author: {
+          userId: row.user_id,
+          displayName: row.display_name,
+          huddleId: row.huddle_id,
+        },
+      })),
+    });
+  } catch (err) {
+    console.error('Load post comments error:', err);
+    res.status(500).json({ error: 'Could not load comments' });
+  }
+});
+
+app.post('/posts/:postId/comments', auth, async (req, res) => {
+  const postId = Number(req.params.postId);
+  const content = typeof req.body?.content === 'string'
+    ? req.body.content.trim()
+    : '';
+  if (!Number.isInteger(postId) || postId <= 0) {
+    return res.status(400).json({ error: 'Invalid post ID' });
+  }
+  if (!content) return res.status(400).json({ error: 'Write a comment first' });
+  if (content.length > 500) {
+    return res.status(400).json({ error: 'Comments can be up to 500 characters' });
+  }
+
+  try {
+    const [posts] = await pool.query(
+      'SELECT post_id FROM posts WHERE post_id = ? LIMIT 1',
+      [postId]
+    );
+    if (posts.length === 0) return res.status(404).json({ error: 'Post not found' });
+
+    const [result] = await pool.query(
+      'INSERT INTO comments (post_id, user_id, content) VALUES (?, ?, ?)',
+      [postId, req.userId, content]
+    );
+    const [rows] = await pool.query(
+      `SELECT c.comment_id, c.content, c.created_at,
+              u.user_id, u.display_name, u.huddle_id
+         FROM comments c
+         JOIN users u ON u.user_id = c.user_id
+        WHERE c.comment_id = ? LIMIT 1`,
+      [result.insertId]
+    );
+    const row = rows[0];
+    res.status(201).json({
+      comment: {
+        commentId: row.comment_id,
+        content: row.content,
+        createdAt: row.created_at,
+        author: {
+          userId: row.user_id,
+          displayName: row.display_name,
+          huddleId: row.huddle_id,
+        },
+      },
+    });
+  } catch (err) {
+    console.error('Create post comment error:', err);
+    res.status(500).json({ error: 'Could not save your comment' });
+  }
+});
+
 
 // ---------------------------------------------------------------
 // Rooms & Room Chat
@@ -1107,7 +1269,17 @@ app.post('/rooms/:roomId/media', auth, async (req, res) => {
     const title = typeof req.body?.title === 'string'
       ? req.body.title.trim().slice(0, 255)
       : '';
-    const mediaType = req.file.mimetype.startsWith('video/') ? 'video' : 'image';
+    const extension = path.extname(req.file.originalname).toLowerCase();
+    const mediaType = videoExtensions.has(extension)
+      ? 'video'
+      : imageExtensions.has(extension)
+        ? 'image'
+        : 'file';
+    if (mediaType === 'file' && req.file.size > maxDocumentSize) {
+      await fs.promises.unlink(path.join(roomMediaDirectory, req.file.filename))
+        .catch(() => {});
+      return res.status(413).json({ error: 'Room files are limited to 100 MB' });
+    }
     let insertedMediaId;
 
     try {
@@ -1163,7 +1335,15 @@ app.post('/rooms/:roomId/media', auth, async (req, res) => {
     }
   } catch (err) {
     console.error('Upload room media error:', err);
-    res.status(500).json({ error: 'Could not save the uploaded media' });
+    const mediaTypeNeedsMigration = [
+      'WARN_DATA_TRUNCATED',
+      'ER_TRUNCATED_WRONG_VALUE_FOR_FIELD',
+    ].includes(err.code);
+    res.status(mediaTypeNeedsMigration ? 409 : 500).json({
+      error: mediaTypeNeedsMigration
+        ? "Run the media_uploads ENUM update in backend/sql/huddle_media_watch.sql"
+        : 'Could not save the uploaded media',
+    });
   }
 });
 
@@ -1218,8 +1398,55 @@ app.get('/rooms/:roomId/media', auth, async (req, res) => {
 });
 
 
+// Issue a short-lived token scoped to one private room file. HTML video and
+// image elements on Flutter Web cannot attach the Authorization header.
+app.post('/rooms/:roomId/media/:mediaId/stream-token', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const mediaId = Number(req.params.mediaId);
+  if (!roomId || !Number.isInteger(mediaId) || mediaId <= 0) {
+    return res.status(400).json({ error: 'Invalid media address' });
+  }
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+    const [rows] = await pool.query(
+      `SELECT media_id FROM media_uploads
+        WHERE media_id = ? AND room_id = ? AND source_type = 'upload'
+        LIMIT 1`,
+      [mediaId, roomId]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Media not found' });
+
+    const streamToken = jwt.sign(
+      { userId: req.userId, roomId, mediaId, mediaStream: true },
+      mediaStreamSecret,
+      { expiresIn: '6h' }
+    );
+    res.json({ streamToken });
+  } catch (err) {
+    console.error('Create media stream token error:', err);
+    res.status(500).json({ error: 'Could not prepare this media for playback' });
+  }
+});
+
 // Stream a private room file only to members, with HTTP range support for seek.
-app.get('/rooms/:roomId/media/:mediaId/file', auth, async (req, res) => {
+app.get('/rooms/:roomId/media/:mediaId/file', (req, res, next) => {
+  const streamToken = req.query.streamToken;
+  if (typeof streamToken !== 'string') return auth(req, res, next);
+  try {
+    const claims = jwt.verify(streamToken, mediaStreamSecret);
+    if (claims.mediaStream !== true ||
+        Number(claims.roomId) !== Number(req.params.roomId) ||
+        Number(claims.mediaId) !== Number(req.params.mediaId)) {
+      return res.status(401).json({ error: 'Invalid media stream token' });
+    }
+    req.userId = claims.userId;
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Expired or invalid media stream token' });
+  }
+}, async (req, res) => {
   const roomId = parseRoomId(req.params.roomId);
   const mediaId = Number(req.params.mediaId);
   if (!roomId || !Number.isInteger(mediaId) || mediaId <= 0) {
@@ -1232,7 +1459,7 @@ app.get('/rooms/:roomId/media/:mediaId/file', auth, async (req, res) => {
     }
 
     const [rows] = await pool.query(
-      `SELECT storage_path, mime_type
+      `SELECT storage_path, mime_type, media_type, original_name
          FROM media_uploads
         WHERE media_id = ? AND room_id = ? AND source_type = 'upload'
         LIMIT 1`,
@@ -1247,6 +1474,9 @@ app.get('/rooms/:roomId/media/:mediaId/file', auth, async (req, res) => {
       return res.status(404).json({ error: 'Media file is missing from the server' });
     }
 
+    if (rows[0].media_type === 'file') {
+      return res.download(filePath, rows[0].original_name);
+    }
     res.type(rows[0].mime_type);
     res.sendFile(filePath);
   } catch (err) {

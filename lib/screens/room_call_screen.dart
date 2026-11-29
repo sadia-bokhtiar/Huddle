@@ -7,10 +7,13 @@ import '../models/room.dart';
 import '../services/room_realtime_service.dart';
 import '../services/room_service.dart';
 import '../theme/room_colors.dart';
+import 'room_media_screen.dart';
 
 /// A small room video call using a peer-to-peer mesh. Each participant joins
 /// the same room and negotiates a WebRTC connection with the other members.
 class RoomCallScreen extends StatefulWidget {
+  static const routeName = '/room-call';
+
   final RoomData room;
 
   const RoomCallScreen({super.key, required this.room});
@@ -307,6 +310,16 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
     if (mounted) Navigator.of(context).pop();
   }
 
+  void _openSharedMedia() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        settings: const RouteSettings(name: '/room-media'),
+        builder: (_) =>
+            RoomMediaScreen(room: widget.room, callInBackground: true),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _realtime?.emit('call:leave', {});
@@ -338,6 +351,14 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
         backgroundColor: roomBlack,
         foregroundColor: roomText,
         title: Text('${widget.room.name} · Video call'),
+        actions: [
+          if (!_loading && _error == null)
+            IconButton(
+              tooltip: 'Watch room media while staying in the call',
+              onPressed: _openSharedMedia,
+              icon: const Icon(Icons.movie_outlined, color: roomRed),
+            ),
+        ],
       ),
       body: SafeArea(
         child: _loading

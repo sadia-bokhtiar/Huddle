@@ -46,6 +46,36 @@ class Post {
   }
 }
 
+class PostComment {
+  final int id;
+  final String content;
+  final DateTime createdAt;
+  final int authorId;
+  final String authorHuddleId;
+  final String authorName;
+
+  const PostComment({
+    required this.id,
+    required this.content,
+    required this.createdAt,
+    required this.authorId,
+    required this.authorHuddleId,
+    required this.authorName,
+  });
+
+  factory PostComment.fromJson(Map<String, dynamic> json) {
+    final author = json['author'] as Map<String, dynamic>;
+    return PostComment(
+      id: (json['commentId'] as num).toInt(),
+      content: json['content'] as String,
+      createdAt: DateTime.parse(json['createdAt'] as String).toLocal(),
+      authorId: (author['userId'] as num).toInt(),
+      authorHuddleId: author['huddleId'] as String,
+      authorName: author['displayName'] as String,
+    );
+  }
+}
+
 /// One page of the feed, plus the cursor for the next (older) page.
 class PostPage {
   final List<Post> posts;

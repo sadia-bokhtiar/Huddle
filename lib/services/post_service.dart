@@ -69,4 +69,46 @@ class PostService {
 
     throw _errorFrom(response, 'Could not load the feed');
   }
+
+  static Future<Map<String, dynamic>> reactToPost(
+    int postId,
+    String type,
+  ) async {
+    final response = await http.post(
+      Uri.parse('${AuthService.baseUrl}/posts/$postId/reactions'),
+      headers: await _headers(),
+      body: jsonEncode({'type': type}),
+    );
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body) as Map<String, dynamic>;
+    }
+    throw _errorFrom(response, 'Could not save your reaction');
+  }
+
+  static Future<List<PostComment>> fetchComments(int postId) async {
+    final response = await http.get(
+      Uri.parse('${AuthService.baseUrl}/posts/$postId/comments'),
+      headers: await _headers(),
+    );
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      return (data['comments'] as List)
+          .map((item) => PostComment.fromJson(item as Map<String, dynamic>))
+          .toList();
+    }
+    throw _errorFrom(response, 'Could not load comments');
+  }
+
+  static Future<PostComment> addComment(int postId, String content) async {
+    final response = await http.post(
+      Uri.parse('${AuthService.baseUrl}/posts/$postId/comments'),
+      headers: await _headers(),
+      body: jsonEncode({'content': content}),
+    );
+    if (response.statusCode == 201) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      return PostComment.fromJson(data['comment'] as Map<String, dynamic>);
+    }
+    throw _errorFrom(response, 'Could not save your comment');
+  }
 }

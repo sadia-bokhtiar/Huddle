@@ -62,3 +62,8 @@ CREATE TABLE IF NOT EXISTS watch_reactions (
   CONSTRAINT fk_watch_reaction_user
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Existing gallery tables may only allow image/video. Keep those rows while
+-- enabling shared documents and audio attachments too.
+ALTER TABLE media_uploads
+  MODIFY COLUMN media_type ENUM('image', 'video', 'file') NOT NULL;

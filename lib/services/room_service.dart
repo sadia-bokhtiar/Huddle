@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:http/http.dart' as http;
@@ -220,6 +221,35 @@ class RoomService {
       return RoomMediaItem.fromJson(data['media'] as Map<String, dynamic>);
     }
     throw _errorFrom(response, 'Could not upload the media');
+  }
+
+  static Future<Uint8List> downloadMediaFile(int roomId, String fileUrl) async {
+    final token = await AuthService.getToken();
+    if (token == null) throw Exception('Please sign in again');
+
+    final response = await http
+        .get(_uri(fileUrl), headers: {'Authorization': 'Bearer $token'})
+        .timeout(const Duration(minutes: 3));
+    if (response.statusCode == 200) return response.bodyBytes;
+    throw _errorFrom(response, 'Could not download this room file');
+  }
+
+  static Future<Uri> createMediaStreamUrl(
+    int roomId,
+    int mediaId,
+    String fileUrl,
+  ) async {
+    final response = await http.post(
+      _uri('/rooms/$roomId/media/$mediaId/stream-token'),
+      headers: await _headers(),
+    );
+    if (response.statusCode != 200) {
+      throw _errorFrom(response, 'Could not prepare this media for playback');
+    }
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    return Uri.parse(
+      '${AuthService.baseUrl}$fileUrl',
+    ).replace(queryParameters: {'streamToken': data['streamToken'] as String});
   }
 
   // ---------- shared playback ----------
