@@ -1,6 +1,6 @@
-import 'dart:io';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
@@ -20,12 +20,19 @@ class VerificationRequiredException implements Exception {
 }
 
 class AuthService {
-  // Chrome / Windows desktop: localhost
-  // Android emulator: http://10.0.2.2:3000
-  // Real phone: your PC's Wi-Fi IP
- static final String baseUrl = Platform.isWindows
-    ? 'http://localhost:3000'
-    : 'http://192.168.0.106:3000';
+  // Chrome and desktop use the backend on this computer. A physical Android
+  // phone reaches the same backend over Wi-Fi using the computer's LAN IP.
+  static String get baseUrl {
+    if (kIsWeb ||
+        defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.macOS ||
+        defaultTargetPlatform == TargetPlatform.linux) {
+      return 'http://localhost:3000';
+    }
+
+    // Update this if the computer receives a different Wi-Fi IP address.
+    return 'http://192.168.0.106:3000';
+  }
 
   static const storage = FlutterSecureStorage();
   static const _tokenKey = 'auth_token';
