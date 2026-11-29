@@ -682,6 +682,151 @@ async function isRoomMember(roomId, userId) {
 }
 
 
+// List members for an existing room. Only members can see the member list.
+app.get('/rooms/:roomId/members', auth, async (req, res) => {
+  const roomId = Number(req.params.roomId);
+
+  if (!Number.isInteger(roomId) || roomId <= 0) {
+    return res.status(400).json({ error: 'Invalid room ID' });
+  }
+
+  try {
+    const requesterIsMember = await isRoomMember(roomId, req.userId);
+    if (!requesterIsMember) {
+      return res.status(403).json({
+        error: 'You are not a member of this room',
+      });
+    }
+
+    const [rows] = await pool.query(
+      `SELECT u.user_id, u.display_name, u.huddle_id, rm.role
+         FROM room_members rm
+         JOIN users u ON u.user_id = rm.user_id
+        WHERE rm.room_id = ?
+        ORDER BY CASE WHEN rm.role = 'host' THEN 0 ELSE 1 END,
+                 u.display_name ASC`,
+      [roomId]
+    );
+
+    res.json({
+      members: rows.map((row) => ({
+        userId: row.user_id,
+        displayName: row.display_name,
+        huddleId: row.huddle_id,
+        role: row.role,
+      })),
+    });
+  } catch (err) {
+    console.error('Get room members error:', err);
+    res.status(500).json({ error: 'Could not load room members' });
+  }
+});
+
+
+// The room host can add an existing, verified account by Huddle ID.
+app.post('/rooms/:roomId/members', auth, async (req, res) => {
+  const roomId = Number(req.params.roomId);
+  const rawHuddleId = req.body?.huddleId;
+
+  if (!Number.isInteger(roomId) || roomId <= 0) {
+    return res.status(400).json({ error: 'Invalid room ID' });
+  }
+
+  const huddleId = typeof rawHuddleId === 'string'
+    ? rawHuddleId.trim().replace(/^@/, '').toLowerCase()
+    : '';
+
+  if (!/^[a-z0-9_]{3,20}$/.test(huddleId)) {
+    return res.status(400).json({ error: 'Enter a valid Huddle ID' });
+  }
+
+  let connection;
+
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    // Lock the host's membership row while checking permissions and adding.
+    const [hostRows] = await connection.query(
+      `SELECT role
+         FROM room_members
+        WHERE room_id = ? AND user_id = ?
+        FOR UPDATE`,
+      [roomId, req.userId]
+    );
+
+    if (hostRows.length === 0 || hostRows[0].role !== 'host') {
+      await connection.rollback();
+      return res.status(403).json({
+        error: 'Only the room host can add members',
+      });
+    }
+
+    const [users] = await connection.query(
+      `SELECT user_id, display_name, huddle_id
+         FROM users
+        WHERE huddle_id = ? AND email_verified = 1
+        LIMIT 1`,
+      [huddleId]
+    );
+
+    if (users.length === 0) {
+      await connection.rollback();
+      return res.status(404).json({
+        error: 'No verified account found with that Huddle ID',
+      });
+    }
+
+    const target = users[0];
+    if (Number(target.user_id) === Number(req.userId)) {
+      await connection.rollback();
+      return res.status(409).json({ error: 'You are already in this room' });
+    }
+
+    const [existing] = await connection.query(
+      `SELECT 1
+         FROM room_members
+        WHERE room_id = ? AND user_id = ?
+        LIMIT 1`,
+      [roomId, target.user_id]
+    );
+
+    if (existing.length > 0) {
+      await connection.rollback();
+      return res.status(409).json({ error: 'This person is already in the room' });
+    }
+
+    await connection.query(
+      `INSERT INTO room_members (room_id, user_id, role)
+       VALUES (?, ?, 'member')`,
+      [roomId, target.user_id]
+    );
+
+    await connection.commit();
+
+    res.status(201).json({
+      member: {
+        userId: target.user_id,
+        displayName: target.display_name,
+        huddleId: target.huddle_id,
+        role: 'member',
+      },
+    });
+  } catch (err) {
+    if (connection) await connection.rollback();
+
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ error: 'This person is already in the room' });
+    }
+
+    console.error('Add room member error:', err);
+    res.status(500).json({ error: 'Could not add the member' });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+
 // Get room messages
 // Example: GET /rooms/1/messages?limit=20
 // Older messages: GET /rooms/1/messages?limit=20&before=50
