@@ -59,14 +59,17 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
   }
 
   Future<void> _pickAndUpload(FileType type) async {
-    final files = await FilePicker.pickFiles(type: type, allowMultiple: false);
-    if (files.isEmpty || !mounted) return;
-    final file = files.first;
-    int size;
+    final file = await FilePicker.pickFile(type: type);
+    if (file == null || !mounted) return;
+    int? size;
     try {
       size = await file.length();
     } catch (error) {
       _showMessage(_mediaError(error));
+      return;
+    }
+    if (size == null) {
+      _showMessage('Could not read the selected file size. Try another file.');
       return;
     }
     if (size > 500 * 1024 * 1024) {

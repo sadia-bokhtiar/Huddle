@@ -25,7 +25,7 @@ class AuthService {
   // Real phone: your PC's Wi-Fi IP
  static final String baseUrl = Platform.isWindows
     ? 'http://localhost:3000'
-    : 'http://192.168.0.104:3000';
+    : 'http://192.168.0.106:3000';
 
   static const storage = FlutterSecureStorage();
   static const _tokenKey = 'auth_token';

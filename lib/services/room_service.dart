@@ -193,6 +193,10 @@ class RoomService {
     PlatformFile file, {
     String? title,
   }) async {
+    final fileLength = await file.length();
+    if (fileLength == null) {
+      throw Exception('Could not read the selected file. Choose it again.');
+    }
     final headers = await _headers();
     headers.remove('Content-Type'); // MultipartRequest adds its own boundary.
     final request = http.MultipartRequest('POST', _uri('/rooms/$roomId/media'))
@@ -205,7 +209,7 @@ class RoomService {
       http.MultipartFile(
         'file',
         file.readAsByteStream(),
-        await file.length(),
+        fileLength,
         filename: file.name,
       ),
     );
