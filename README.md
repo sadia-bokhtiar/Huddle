@@ -29,7 +29,9 @@ before deploying. Do not put `.env` or database passwords in Git.
 
 In Render, connect this repository and set the MySQL host, app username,
 password, `DB_NAME=huddle`, `JWT_SECRET`, and `CORS_ORIGINS` in the service
-environment. Keep the same `JWT_SECRET` between deploys. Deploy and confirm
+environment. For email OTP, also set `MAIL_USER` to the Gmail address and
+`MAIL_APP_PASSWORD` to its Google App Password (not the regular Gmail password).
+Keep the same `JWT_SECRET` between deploys. Deploy and confirm
 `/health` reports `database: connected`. Socket.IO calls require the service to
 allow WebSocket upgrades. Uploaded files currently use local disk; configure a
 persistent disk or object storage before relying on hosted uploads, since an

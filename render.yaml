@@ -24,5 +24,9 @@ services:
         value: true
       - key: JWT_SECRET
         generateValue: true
+      - key: MAIL_USER
+        sync: false
+      - key: MAIL_APP_PASSWORD
+        sync: false
       - key: CORS_ORIGINS
         sync: false
