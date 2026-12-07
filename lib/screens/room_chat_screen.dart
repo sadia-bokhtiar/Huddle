@@ -3,10 +3,15 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../models/room.dart';
+import '../services/room_realtime_service.dart';
 import '../services/room_service.dart';
 import '../theme/room_colors.dart';
 import 'room_call_screen.dart';
+import 'room_call_history_screen.dart';
+import 'room_events_screen.dart';
+import 'room_explore_screen.dart';
 import 'room_media_screen.dart';
+import 'room_scribble_screen.dart';
 
 String _friendlyError(Object error) {
   final text = error.toString();
@@ -25,8 +30,8 @@ String _formatTime(DateTime time) {
 
 /// Room chat: every message is saved in MySQL with the id of the person who
 /// sent it, so it is still there when you come back, and everyone in the
-/// room sees who wrote what. New messages arrive by polling every 3 seconds
-/// (Socket.IO will replace the polling later).
+/// room sees who wrote what. New messages are polled every 3 seconds, while
+/// message deletions are broadcast immediately over Socket.IO.
 class RoomChatScreen extends StatefulWidget {
   final RoomData room;
 
@@ -50,7 +55,9 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
   final ScrollController _scrollController = ScrollController();
 
   final List<RoomMessage> _messages = [];
+  final Set<int> _deletingMessageIds = {};
   List<RoomMember> _members = [];
+  RoomRealtimeService? _liveMessages;
 
   bool _loading = true;
   bool _sending = false;
@@ -71,15 +78,45 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
   void initState() {
     super.initState();
     _loadInitial();
+    unawaited(_connectRoomMessages());
     _timer = Timer.periodic(_pollInterval, (_) => _poll());
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _liveMessages?.dispose();
     _messageController.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  Future<void> _connectRoomMessages() async {
+    try {
+      final realtime = await RoomRealtimeService.connect(
+        listeners: {'room:message-deleted': _onMessageDeleted},
+      );
+      final subscription = await realtime.emitWithAck('room:subscribe', {
+        'roomId': widget.room.id,
+      });
+      if (subscription['ok'] != true || !mounted) {
+        realtime.dispose();
+        return;
+      }
+      _liveMessages = realtime;
+    } catch (_) {
+      // The regular message refresh still works if live updates are offline.
+    }
+  }
+
+  void _onMessageDeleted(dynamic raw) {
+    if (raw is! Map) return;
+    final messageId = (raw['messageId'] as num?)?.toInt();
+    if (messageId == null || !mounted) return;
+    setState(() {
+      _messages.removeWhere((message) => message.id == messageId);
+      _deletingMessageIds.remove(messageId);
+    });
   }
 
   // ---------- loading ----------
@@ -206,6 +243,42 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
       _showMessage(_friendlyError(e));
     } finally {
       if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _deleteMessage(RoomMessage message) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete message?'),
+        content: const Text(
+          'This message will be removed for everyone in the room.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.tonal(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _deletingMessageIds.add(message.id));
+    try {
+      await RoomService.deleteMessage(widget.room.id, message.id);
+      if (!mounted) return;
+      setState(() {
+        _messages.removeWhere((item) => item.id == message.id);
+        _deletingMessageIds.remove(message.id);
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _deletingMessageIds.remove(message.id));
+      _showMessage(_friendlyError(error));
     }
   }
 
@@ -595,6 +668,7 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
 
   Widget _buildMessageBubble(RoomMessage message) {
     final mine = _isMine(message);
+    final canDelete = mine || widget.room.isHost;
 
     return Align(
       alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
@@ -608,14 +682,43 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
               ? CrossAxisAlignment.end
               : CrossAxisAlignment.start,
           children: [
-            Padding(
-              padding: const EdgeInsets.only(left: 4, right: 4, bottom: 5),
-              child: Text(
-                mine
-                    ? 'You'
-                    : '${message.senderName}  @${message.senderHuddleId}',
-                style: const TextStyle(color: roomMuted, fontSize: 10),
-              ),
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 2,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(left: 4, right: 4, bottom: 5),
+                  child: Text(
+                    mine
+                        ? 'You'
+                        : '${message.senderName}  @${message.senderHuddleId}',
+                    style: const TextStyle(color: roomMuted, fontSize: 10),
+                  ),
+                ),
+                if (canDelete)
+                  SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: IconButton(
+                      tooltip: 'Delete message',
+                      padding: EdgeInsets.zero,
+                      onPressed: _deletingMessageIds.contains(message.id)
+                          ? null
+                          : () => _deleteMessage(message),
+                      icon: _deletingMessageIds.contains(message.id)
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(
+                              Icons.delete_outline_rounded,
+                              color: roomMuted,
+                              size: 17,
+                            ),
+                    ),
+                  ),
+              ],
             ),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
@@ -851,6 +954,89 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
                 onTap: () {
                   Navigator.pop(sheetContext);
                   _openMedia();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.draw_rounded, color: roomRed),
+                title: const Text(
+                  'Scribble Party',
+                  style: TextStyle(color: roomText),
+                ),
+                subtitle: const Text(
+                  'Take turns drawing and guessing with room members',
+                  style: TextStyle(color: roomMuted),
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => RoomScribbleScreen(room: widget.room),
+                    ),
+                  );
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.public_rounded, color: roomRed),
+                title: const Text(
+                  'Explore together',
+                  style: TextStyle(color: roomText),
+                ),
+                subtitle: const Text(
+                  'Open the room’s shared world map',
+                  style: TextStyle(color: roomMuted),
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => RoomExploreScreen(room: widget.room),
+                    ),
+                  );
+                },
+              ),
+              ListTile(
+                leading: const Icon(
+                  Icons.event_available_rounded,
+                  color: roomRed,
+                ),
+                title: const Text(
+                  'Room events',
+                  style: TextStyle(color: roomText),
+                ),
+                subtitle: const Text(
+                  'Plan the next hangout',
+                  style: TextStyle(color: roomMuted),
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => RoomEventsScreen(room: widget.room),
+                    ),
+                  );
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.history_rounded, color: roomRed),
+                title: const Text(
+                  'Call history',
+                  style: TextStyle(color: roomText),
+                ),
+                subtitle: const Text(
+                  'Missed calls and call duration',
+                  style: TextStyle(color: roomMuted),
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => RoomCallHistoryScreen(room: widget.room),
+                    ),
+                  );
                 },
               ),
               ListTile(

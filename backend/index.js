@@ -1,20 +1,48 @@
-require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+require('dotenv').config({
+  path: process.env.HUDDLE_ENV_FILE ||
+    (fs.existsSync(path.join(__dirname, '.env'))
+      ? path.join(__dirname, '.env')
+      : path.join(process.cwd(), '.env')),
+});
 const express = require('express');
 const cors = require('cors');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { randomInt, randomUUID, createHmac } = require('crypto');
-const fs = require('fs');
-const path = require('path');
 const http = require('http');
 const multer = require('multer');
 const { Server } = require('socket.io');
+const { buildSchema, graphql } = require('graphql');
 const pool = require('./db');
 const { sendVerificationCode } = require('./mailer');
 
 const app = express();
-app.use(cors());
+const allowedOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',').map((origin) => origin.trim()).filter(Boolean);
+const corsOptions = allowedOrigins.length
+  ? { origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+      callback(new Error('Origin is not allowed by Huddle CORS policy'));
+    } }
+  : {};
+app.use(cors(corsOptions));
 app.use(express.json());
+const backendBuild = 'huddle-room-graphql-2026-11';
+app.use((_req, res, next) => {
+  res.setHeader('X-Huddle-Backend', backendBuild);
+  next();
+});
+app.get('/health', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ service: 'huddle-backend', build: backendBuild, database: 'connected' });
+  } catch (err) {
+    console.error('Health database check failed:', err.code || err.message);
+    res.status(503).json({ service: 'huddle-backend', build: backendBuild, database: 'unavailable' });
+  }
+});
 const mediaStreamSecret = createHmac('sha256', process.env.JWT_SECRET || '')
   .update('huddle-room-media-stream')
   .digest('hex');
@@ -842,6 +870,60 @@ app.post('/posts/:postId/reactions', auth, async (req, res) => {
   }
 });
 
+app.get('/posts/:postId/rating', auth, async (req, res) => {
+  const postId = parseRoomId(req.params.postId);
+  if (!postId) return res.status(400).json({ error: 'Invalid post ID' });
+  try {
+    const [rows] = await pool.query(
+      `SELECT ROUND(AVG(rating), 1) AS average_rating, COUNT(*) AS rating_count,
+              (SELECT rating FROM post_ratings
+                WHERE post_id = ? AND user_id = ?) AS my_rating
+         FROM post_ratings WHERE post_id = ?`,
+      [postId, req.userId, postId]
+    );
+    res.json({
+      averageRating: Number(rows[0].average_rating || 0),
+      ratingCount: Number(rows[0].rating_count || 0),
+      myRating: rows[0].my_rating == null ? null : Number(rows[0].my_rating),
+    });
+  } catch (err) {
+    if (err.code !== 'ER_NO_SUCH_TABLE') {
+      console.error('Load post rating error:', err.code || err.message);
+    }
+    res.status(500).json({ error: 'Post rating needs backend/sql/huddle_post_rating.sql to be run once' });
+  }
+});
+
+app.put('/posts/:postId/rating', auth, async (req, res) => {
+  const postId = parseRoomId(req.params.postId);
+  const rating = Number(req.body?.rating);
+  if (!postId || !Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return res.status(400).json({ error: 'Choose a rating from 1 to 5 stars' });
+  }
+  try {
+    await pool.query(
+      `INSERT INTO post_ratings (post_id, user_id, rating) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE rating = VALUES(rating), updated_at = CURRENT_TIMESTAMP`,
+      [postId, req.userId, rating]
+    );
+    const [rows] = await pool.query(
+      `SELECT ROUND(AVG(rating), 1) AS average_rating, COUNT(*) AS rating_count
+         FROM post_ratings WHERE post_id = ?`, [postId]
+    );
+    res.json({
+      postId,
+      myRating: rating,
+      averageRating: Number(rows[0].average_rating || 0),
+      ratingCount: Number(rows[0].rating_count || 0),
+    });
+  } catch (err) {
+    if (err.code !== 'ER_NO_SUCH_TABLE') {
+      console.error('Save post rating error:', err.code || err.message);
+    }
+    res.status(500).json({ error: 'Post rating needs backend/sql/huddle_post_rating.sql to be run once' });
+  }
+});
+
 // Load and create comments on a feed post.
 app.get('/posts/:postId/comments', auth, async (req, res) => {
   const postId = Number(req.params.postId);
@@ -926,6 +1008,45 @@ app.post('/posts/:postId/comments', auth, async (req, res) => {
   } catch (err) {
     console.error('Create post comment error:', err);
     res.status(500).json({ error: 'Could not save your comment' });
+  }
+});
+
+async function removePostComment(postId, commentId, userId) {
+  const [rows] = await pool.query(
+    `SELECT c.user_id AS comment_author_id, p.user_id AS post_author_id
+       FROM comments c JOIN posts p ON p.post_id = c.post_id
+      WHERE c.comment_id = ? AND c.post_id = ? LIMIT 1`,
+    [commentId, postId]
+  );
+  if (!rows.length) {
+    const error = new Error('Comment not found');
+    error.statusCode = 404;
+    throw error;
+  }
+  if (Number(rows[0].comment_author_id) !== Number(userId) &&
+      Number(rows[0].post_author_id) !== Number(userId)) {
+    const error = new Error('Only the comment author or post author can delete this comment');
+    error.statusCode = 403;
+    throw error;
+  }
+  await pool.query(
+    'DELETE FROM comments WHERE comment_id = ? AND post_id = ?',
+    [commentId, postId]
+  );
+  return true;
+}
+
+app.delete('/posts/:postId/comments/:commentId', auth, async (req, res) => {
+  const postId = parseRoomId(req.params.postId);
+  const commentId = parseRoomId(req.params.commentId);
+  if (!postId || !commentId) return res.status(400).json({ error: 'Invalid comment' });
+  try {
+    await removePostComment(postId, commentId, req.userId);
+    res.json({ deleted: true, commentId });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    console.error('Delete post comment error:', err);
+    res.status(500).json({ error: 'Could not delete the comment' });
   }
 });
 
@@ -1412,6 +1533,52 @@ app.post('/rooms/:roomId/messages', auth, async (req, res) => {
   }
 });
 
+async function removeRoomMessage(roomId, messageId, userId) {
+  const [rows] = await pool.query(
+    `SELECT m.sender_id, rm.role
+       FROM room_members rm
+       LEFT JOIN room_messages m
+         ON m.room_id = rm.room_id AND m.message_id = ?
+      WHERE rm.room_id = ? AND rm.user_id = ? LIMIT 1`,
+    [messageId, roomId, userId]
+  );
+  if (!rows.length) {
+    const error = new Error('You are not a member of this room');
+    error.statusCode = 403;
+    throw error;
+  }
+  if (rows[0].sender_id == null) {
+    const error = new Error('Message not found');
+    error.statusCode = 404;
+    throw error;
+  }
+  if (Number(rows[0].sender_id) !== Number(userId) && rows[0].role !== 'host') {
+    const error = new Error('Only the sender or room host can delete this message');
+    error.statusCode = 403;
+    throw error;
+  }
+  await pool.query(
+    'DELETE FROM room_messages WHERE room_id = ? AND message_id = ?',
+    [roomId, messageId]
+  );
+  return true;
+}
+
+app.delete('/rooms/:roomId/messages/:messageId', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const messageId = parseRoomId(req.params.messageId);
+  if (!roomId || !messageId) return res.status(400).json({ error: 'Invalid message' });
+  try {
+    await removeRoomMessage(roomId, messageId, req.userId);
+    io.to(`room:${roomId}`).emit('room:message-deleted', { messageId });
+    res.json({ deleted: true, messageId });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    console.error('Delete room message error:', err);
+    res.status(500).json({ error: 'Could not delete the message' });
+  }
+});
+
 
 // Upload media to a room. Uploads are private and are served through the
 // membership-checked file route below instead of public static hosting.
@@ -1852,10 +2019,366 @@ app.post('/rooms/:roomId/watch-sessions/:sessionId/reactions', auth, async (req,
   }
 });
 
+// ---------------------------------------------------------------
+// Room calls, shared exploration and room events
+// ---------------------------------------------------------------
+
+function roomDateToIso(value) {
+  if (value instanceof Date) return value.toISOString();
+  return new Date(`${String(value).replace(' ', 'T')}Z`).toISOString();
+}
+
+app.get('/rooms/:roomId/calls', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  if (!roomId) return res.status(400).json({ error: 'Invalid room ID' });
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+    const [rows] = await pool.query(
+      `SELECT cs.call_id, cs.started_by, cs.call_status, cs.created_at,
+              cs.answered_at, cs.ended_at, cs.duration_seconds,
+              caller.display_name AS caller_name, caller.huddle_id AS caller_huddle_id,
+              mine.call_status AS my_status,
+              (SELECT COUNT(*) FROM call_participants cp
+                WHERE cp.call_id = cs.call_id AND cp.joined_at IS NOT NULL) AS participant_count
+         FROM call_sessions cs
+         JOIN users caller ON caller.user_id = cs.started_by
+         LEFT JOIN call_participants mine
+           ON mine.call_id = cs.call_id AND mine.user_id = ?
+        WHERE cs.room_id = ?
+        ORDER BY cs.created_at DESC LIMIT 50`,
+      [req.userId, roomId]
+    );
+    res.json({ calls: rows.map((row) => ({
+      callId: row.call_id,
+      callerId: row.started_by,
+      callerName: row.caller_name,
+      callerHuddleId: row.caller_huddle_id,
+      isCaller: Number(row.started_by) === Number(req.userId),
+      callStatus: row.call_status,
+      myStatus: row.my_status,
+      participantCount: Number(row.participant_count),
+      createdAt: roomDateToIso(row.created_at),
+      answeredAt: row.answered_at ? roomDateToIso(row.answered_at) : null,
+      endedAt: row.ended_at ? roomDateToIso(row.ended_at) : null,
+      durationSeconds: Number(row.duration_seconds),
+    })) });
+  } catch (err) {
+    console.error('Get room call history error:', err);
+    res.status(500).json({ error: 'Could not load call history. Run the room collaboration SQL first.' });
+  }
+});
+
+app.get('/rooms/:roomId/events', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  if (!roomId) return res.status(400).json({ error: 'Invalid room ID' });
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+    const [rows] = await pool.query(
+      `SELECT e.event_id, e.title, e.description,
+              DATE_FORMAT(e.starts_at, '%Y-%m-%dT%H:%i:%sZ') AS starts_at_utc,
+              e.created_at,
+              e.created_by, u.display_name AS creator_name, u.huddle_id AS creator_huddle_id
+         FROM room_events e JOIN users u ON u.user_id = e.created_by
+        WHERE e.room_id = ? ORDER BY e.starts_at ASC LIMIT 100`,
+      [roomId]
+    );
+    res.json({ events: rows.map((row) => ({
+      eventId: row.event_id,
+      title: row.title,
+      description: row.description || '',
+      startsAt: row.starts_at_utc,
+      createdAt: roomDateToIso(row.created_at),
+      createdBy: row.created_by,
+      creatorName: row.creator_name,
+      creatorHuddleId: row.creator_huddle_id,
+    })) });
+  } catch (err) {
+    console.error('Get room events error:', err);
+    res.status(500).json({ error: 'Could not load events. Run the room collaboration SQL first.' });
+  }
+});
+
+app.post('/rooms/:roomId/events', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  const startsAt = new Date(req.body?.startsAt);
+  if (!roomId) return res.status(400).json({ error: 'Invalid room ID' });
+  if (!title || title.length > 120 || description.length > 500 || Number.isNaN(startsAt.getTime())) {
+    return res.status(400).json({ error: 'Enter a title, optional short details, and a valid date/time' });
+  }
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+    const [result] = await pool.query(
+      'INSERT INTO room_events (room_id, created_by, title, description, starts_at) VALUES (?, ?, ?, ?, ?)',
+      [roomId, req.userId, title, description || null, startsAt.toISOString().slice(0, 19).replace('T', ' ')]
+    );
+    const [rows] = await pool.query(
+      `SELECT u.display_name AS creator_name, u.huddle_id AS creator_huddle_id
+         FROM users u WHERE u.user_id = ? LIMIT 1`, [req.userId]
+    );
+    const event = {
+      eventId: result.insertId,
+      title,
+      description,
+      startsAt: startsAt.toISOString(),
+      createdAt: new Date().toISOString(),
+      createdBy: req.userId,
+      creatorName: rows[0]?.creator_name || 'Room member',
+      creatorHuddleId: rows[0]?.creator_huddle_id || '',
+    };
+    io.to(`room:${roomId}`).emit('event:created', event);
+    res.status(201).json({ event });
+  } catch (err) {
+    console.error('Create room event error:', err);
+    res.status(500).json({ error: 'Could not create event. Run the room collaboration SQL first.' });
+  }
+});
+
+app.get('/rooms/:roomId/exploration', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  if (!roomId) return res.status(400).json({ error: 'Invalid room ID' });
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+    const [rows] = await pool.query(
+      `SELECT es.exploration_id, es.room_id, es.started_by, es.place_name,
+              es.latitude, es.longitude, es.zoom, es.updated_at,
+              u.display_name AS starter_name
+         FROM room_exploration_sessions es JOIN users u ON u.user_id = es.started_by
+        WHERE es.room_id = ? AND es.is_active = 1
+        ORDER BY es.updated_at DESC LIMIT 1`, [roomId]
+    );
+    const row = rows[0];
+    res.json({ session: row ? {
+      explorationId: row.exploration_id,
+      roomId: row.room_id,
+      startedBy: row.started_by,
+      starterName: row.starter_name,
+      placeName: row.place_name,
+      latitude: Number(row.latitude),
+      longitude: Number(row.longitude),
+      zoom: Number(row.zoom),
+      updatedAt: roomDateToIso(row.updated_at),
+    } : null });
+  } catch (err) {
+    console.error('Get room exploration error:', err);
+    res.status(500).json({ error: 'Could not load shared map. Run the room collaboration SQL first.' });
+  }
+});
+
+app.post('/rooms/:roomId/exploration', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const placeName = typeof req.body?.placeName === 'string' ? req.body.placeName.trim().slice(0, 120) : 'World tour';
+  const latitude = req.body?.latitude === undefined ? 23.8103 : Number(req.body.latitude);
+  const longitude = req.body?.longitude === undefined ? 90.4125 : Number(req.body.longitude);
+  const zoom = req.body?.zoom === undefined ? 4 : Number(req.body.zoom);
+  if (!roomId) return res.status(400).json({ error: 'Invalid room ID' });
+  if (!Number.isFinite(latitude) || latitude < -85 || latitude > 85 ||
+      !Number.isFinite(longitude) || longitude < -180 || longitude > 180 ||
+      !Number.isFinite(zoom) || zoom < 2 || zoom > 18) {
+    return res.status(400).json({ error: 'Invalid starting map location' });
+  }
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+    const connection = await pool.getConnection();
+    let explorationId;
+    try {
+      await connection.beginTransaction();
+      await connection.query('UPDATE room_exploration_sessions SET is_active = 0 WHERE room_id = ? AND is_active = 1', [roomId]);
+      const [result] = await connection.query(
+        `INSERT INTO room_exploration_sessions
+          (room_id, started_by, place_name, latitude, longitude, zoom)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [roomId, req.userId, placeName || 'World tour', latitude, longitude, zoom]
+      );
+      explorationId = result.insertId;
+      await connection.commit();
+    } catch (err) {
+      await connection.rollback();
+      throw err;
+    } finally {
+      connection.release();
+    }
+    const [rows] = await pool.query(
+      'SELECT display_name FROM users WHERE user_id = ? LIMIT 1', [req.userId]
+    );
+    const session = {
+      explorationId,
+      roomId,
+      startedBy: req.userId,
+      starterName: rows[0]?.display_name || 'Room member',
+      placeName: placeName || 'World tour',
+      latitude,
+      longitude,
+      zoom,
+      updatedAt: new Date().toISOString(),
+    };
+    io.to(`room:${roomId}`).emit('explore:state', session);
+    res.status(201).json({ session });
+  } catch (err) {
+    console.error('Start room exploration error:', err);
+    res.status(500).json({ error: 'Could not start shared map. Run the room collaboration SQL first.' });
+  }
+});
+
+app.put('/rooms/:roomId/exploration/:explorationId', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const explorationId = parseRoomId(req.params.explorationId);
+  const latitude = Number(req.body?.latitude);
+  const longitude = Number(req.body?.longitude);
+  const zoom = Number(req.body?.zoom);
+  if (!roomId || !explorationId || !Number.isFinite(latitude) || latitude < -85 || latitude > 85 ||
+      !Number.isFinite(longitude) || longitude < -180 || longitude > 180 ||
+      !Number.isFinite(zoom) || zoom < 2 || zoom > 18) {
+    return res.status(400).json({ error: 'Invalid map location or zoom' });
+  }
+  try {
+    const [result] = await pool.query(
+      `UPDATE room_exploration_sessions es
+         JOIN room_members rm ON rm.room_id = es.room_id AND rm.user_id = ?
+          SET es.latitude = ?, es.longitude = ?, es.zoom = ?
+        WHERE es.exploration_id = ? AND es.room_id = ? AND es.is_active = 1`,
+      [req.userId, latitude, longitude, zoom, explorationId, roomId]
+    );
+    if (!result.affectedRows) return res.status(404).json({ error: 'Shared map session not found' });
+    const state = { explorationId, roomId, latitude, longitude, zoom, updatedBy: req.userId };
+    io.to(`room:${roomId}`).emit('explore:state', state);
+    res.json({ state });
+  } catch (err) {
+    console.error('Update room exploration error:', err);
+    res.status(500).json({ error: 'Could not update shared map' });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 const server = http.createServer(app);
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`Port ${PORT} is already in use. Stop the old Huddle backend before starting this one.`);
+    process.exit(1);
+  }
+  console.error('Huddle backend server error:', err.message);
+  process.exitCode = 1;
+});
 const io = new Server(server, {
-  cors: { origin: '*', methods: ['GET', 'POST'] },
+  cors: { ...corsOptions, methods: ['GET', 'POST'] },
+});
+
+const graphSchema = buildSchema(`
+  type Author { userId: Int!, displayName: String!, huddleId: String! }
+  type Comment { commentId: Int!, content: String!, createdAt: String!, author: Author! }
+  type Sender { userId: Int!, displayName: String!, huddleId: String! }
+  type RoomMessage { messageId: Int!, roomId: Int!, message: String!, createdAt: String!, sender: Sender! }
+  type Query {
+    comments(postId: Int!): [Comment!]!
+    roomMessages(roomId: Int!, limit: Int = 30, before: Int): [RoomMessage!]!
+  }
+  type Mutation {
+    addComment(postId: Int!, content: String!): Comment!
+    deleteComment(postId: Int!, commentId: Int!): Boolean!
+    deleteRoomMessage(roomId: Int!, messageId: Int!): Boolean!
+  }
+`);
+
+app.post('/graphql', auth, async (req, res) => {
+  const source = typeof req.body?.query === 'string' ? req.body.query : '';
+  if (!source || source.length > 20000) {
+    return res.status(400).json({ errors: [{ message: 'Send a GraphQL query under 20 KB' }] });
+  }
+  try {
+    const result = await graphql({
+      schema: graphSchema,
+      source,
+      variableValues: req.body?.variables,
+      operationName: req.body?.operationName,
+      contextValue: { userId: req.userId },
+      rootValue: {
+        comments: async ({ postId }) => {
+          const [rows] = await pool.query(
+            `SELECT c.comment_id, c.content, c.created_at, u.user_id,
+                    u.display_name, u.huddle_id
+               FROM comments c JOIN users u ON u.user_id = c.user_id
+              WHERE c.post_id = ? ORDER BY c.comment_id ASC LIMIT 100`, [postId]
+          );
+          return rows.map((row) => ({
+            commentId: row.comment_id,
+            content: row.content,
+            createdAt: roomDateToIso(row.created_at),
+            author: { userId: row.user_id, displayName: row.display_name, huddleId: row.huddle_id },
+          }));
+        },
+        roomMessages: async ({ roomId, limit = 30, before }, { userId }) => {
+          if (!(await isRoomMember(roomId, userId))) throw new Error('You are not a member of this room');
+          const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 50);
+          const params = [roomId];
+          let cursorSql = '';
+          if (before != null) {
+            cursorSql = ' AND m.message_id < ?';
+            params.push(before);
+          }
+          params.push(safeLimit);
+          const [rows] = await pool.query(
+            `SELECT m.message_id, m.room_id, m.message_text, m.created_at,
+                    u.user_id, u.display_name, u.huddle_id
+               FROM room_messages m JOIN users u ON u.user_id = m.sender_id
+              WHERE m.room_id = ?${cursorSql}
+              ORDER BY m.message_id DESC LIMIT ?`, params
+          );
+          return rows.reverse().map((row) => ({
+            messageId: row.message_id,
+            roomId: row.room_id,
+            message: row.message_text,
+            createdAt: roomDateToIso(row.created_at),
+            sender: { userId: row.user_id, displayName: row.display_name, huddleId: row.huddle_id },
+          }));
+        },
+        addComment: async ({ postId, content }, { userId }) => {
+          const text = typeof content === 'string' ? content.trim() : '';
+          if (!Number.isInteger(postId) || postId < 1 || !text || text.length > 500) {
+            throw new Error('Comment requires a valid post and 1–500 characters');
+          }
+          const [result] = await pool.query(
+            'INSERT INTO comments (post_id, user_id, content) VALUES (?, ?, ?)',
+            [postId, userId, text]
+          );
+          const [rows] = await pool.query(
+            `SELECT c.comment_id, c.content, c.created_at, u.user_id,
+                    u.display_name, u.huddle_id
+               FROM comments c JOIN users u ON u.user_id = c.user_id
+              WHERE c.comment_id = ? LIMIT 1`, [result.insertId]
+          );
+          const row = rows[0];
+          return {
+            commentId: row.comment_id,
+            content: row.content,
+            createdAt: roomDateToIso(row.created_at),
+            author: { userId: row.user_id, displayName: row.display_name, huddleId: row.huddle_id },
+          };
+        },
+        deleteComment: ({ postId, commentId }, { userId }) =>
+          removePostComment(postId, commentId, userId),
+        deleteRoomMessage: async ({ roomId, messageId }, { userId }) => {
+          await removeRoomMessage(roomId, messageId, userId);
+          io.to(`room:${roomId}`).emit('room:message-deleted', { messageId });
+          return true;
+        },
+      },
+    });
+    res.json(result);
+  } catch (err) {
+    console.error('GraphQL request error:', err);
+    res.status(500).json({ errors: [{ message: 'Could not process the GraphQL request' }] });
+  }
 });
 
 io.use((socket, next) => {
@@ -1869,7 +2392,450 @@ io.use((socket, next) => {
   }
 });
 
+async function leaveCall(socket) {
+  const roomName = socket.data.callRoom;
+  const callId = socket.data.callId;
+  if (!roomName) return;
+  socket.to(roomName).emit('call:peer-left', { peerId: socket.id });
+  socket.leave(roomName);
+  socket.data.callRoom = null;
+  socket.data.callId = null;
+
+  if (!callId) return;
+  try {
+    await pool.query(
+      `UPDATE call_participants
+          SET call_status = 'left', left_at = NOW()
+        WHERE call_id = ? AND user_id = ? AND call_status = 'accepted' AND joined_at IS NOT NULL`,
+      [callId, socket.data.userId]
+    );
+    const [active] = await pool.query(
+      `SELECT COUNT(*) AS count FROM call_participants
+        WHERE call_id = ? AND call_status = 'accepted' AND joined_at IS NOT NULL AND left_at IS NULL`, [callId]
+    );
+    if (Number(active[0].count) === 0) {
+      await pool.query(
+        `UPDATE call_sessions
+            SET call_status = IF(answered_at IS NULL, 'missed', 'completed'),
+                ended_at = NOW(),
+                duration_seconds = IF(answered_at IS NULL, 0, TIMESTAMPDIFF(SECOND, answered_at, NOW()))
+          WHERE call_id = ? AND call_status IN ('ringing', 'active')`, [callId]
+      );
+      await pool.query(
+        `UPDATE call_participants SET call_status = 'missed'
+          WHERE call_id = ? AND call_status IN ('invited', 'accepted') AND joined_at IS NULL`, [callId]
+      );
+      io.to(roomName).emit('call:ended', { callId });
+    }
+  } catch (err) {
+    console.error('Could not finish call record:', err.message);
+  }
+}
+
+const scribbleWordBank = [
+  'rainbow', 'telescope', 'watermelon', 'skateboard', 'butterfly',
+  'popcorn', 'volcano', 'spaceship', 'cactus', 'lighthouse',
+  'snowman', 'backpack', 'pancake', 'seahorse', 'jellyfish',
+  'toothbrush', 'rollercoaster', 'dragon', 'guitar', 'pineapple',
+];
+const scribbleGames = new Map();
+
+function getScribbleGame(roomId) {
+  let game = scribbleGames.get(roomId);
+  if (!game) {
+    game = {
+      roomId,
+      phase: 'waiting',
+      round: 0,
+      drawerId: null,
+      word: null,
+      players: new Map(),
+      strokes: [],
+      guessed: new Set(),
+      timer: null,
+    };
+    scribbleGames.set(roomId, game);
+  }
+  return game;
+}
+
+function sendScribbleState(roomId) {
+  const game = scribbleGames.get(roomId);
+  if (!game) return;
+  const players = [...game.players.values()].map((player) => ({ ...player }));
+  for (const player of players) {
+    io.to(`user:${player.userId}`).emit('scribble:state', {
+      roomId,
+      phase: game.phase,
+      round: game.round,
+      drawerId: game.drawerId,
+      drawerName: game.players.get(game.drawerId)?.displayName || null,
+      word: player.userId === game.drawerId ? game.word : null,
+      wordLength: game.word?.length || 0,
+      players,
+      strokes: game.strokes,
+    });
+  }
+}
+
+function startScribbleRound(roomId, advance = false) {
+  const game = scribbleGames.get(roomId);
+  if (!game) return;
+  if (game.timer) clearTimeout(game.timer);
+  const players = [...game.players.values()];
+  if (players.length < 2) {
+    game.phase = 'waiting';
+    game.drawerId = null;
+    game.word = null;
+    game.strokes = [];
+    sendScribbleState(roomId);
+    return;
+  }
+  let drawerIndex = 0;
+  if (advance && game.drawerId != null) {
+    const previous = players.findIndex((player) => player.userId === game.drawerId);
+    drawerIndex = previous < 0 ? 0 : (previous + 1) % players.length;
+  }
+  game.drawerId = players[drawerIndex].userId;
+  game.word = scribbleWordBank[randomInt(scribbleWordBank.length)];
+  game.round += 1;
+  game.phase = 'drawing';
+  game.strokes = [];
+  game.guessed = new Set();
+  sendScribbleState(roomId);
+  game.timer = setTimeout(() => {
+    io.to(`scribble:${roomId}`).emit('scribble:round-ended', { word: game.word });
+    game.timer = setTimeout(() => startScribbleRound(roomId, true), 2500);
+  }, 60000);
+}
+
+function leaveScribble(socket) {
+  const roomId = socket.data.scribbleRoom;
+  if (!roomId) return;
+  socket.leave(`scribble:${roomId}`);
+  socket.data.scribbleRoom = null;
+  const game = scribbleGames.get(roomId);
+  if (!game) return;
+  game.players.delete(Number(socket.data.userId));
+  if (game.drawerId === Number(socket.data.userId) && game.phase === 'drawing') {
+    startScribbleRound(roomId, true);
+  } else {
+    sendScribbleState(roomId);
+  }
+  if (game.players.size === 0) {
+    if (game.timer) clearTimeout(game.timer);
+    scribbleGames.delete(roomId);
+  }
+}
+
 io.on('connection', (socket) => {
+  const userRoom = `user:${socket.data.userId}`;
+  socket.join(userRoom);
+
+  // Replay unanswered invitations when the user reconnects while the call is ringing.
+  (async () => {
+    try {
+      const [pending] = await pool.query(
+        `SELECT cs.call_id, cs.room_id, r.room_name, caller.display_name, caller.huddle_id
+           FROM call_participants cp
+           JOIN call_sessions cs ON cs.call_id = cp.call_id
+           JOIN rooms r ON r.room_id = cs.room_id
+           JOIN users caller ON caller.user_id = cs.started_by
+          WHERE cp.user_id = ? AND cp.call_status = 'invited'
+            AND cs.call_status IN ('ringing', 'active')
+          ORDER BY cs.created_at DESC LIMIT 10`, [socket.data.userId]
+      );
+      for (const call of pending) {
+        socket.emit('call:incoming', {
+          callId: call.call_id,
+          roomId: call.room_id,
+          roomName: call.room_name,
+          callerName: call.display_name,
+          callerHuddleId: call.huddle_id,
+        });
+      }
+    } catch (err) {
+      // The collaboration migration may not be installed yet.
+      if (err.code !== 'ER_NO_SUCH_TABLE') console.error('Could not replay calls:', err.message);
+    }
+  })();
+
+  socket.on('room:subscribe', async (payload = {}, acknowledge) => {
+    const roomId = parseRoomId(payload.roomId);
+    if (!roomId || !(await isRoomMember(roomId, socket.data.userId))) {
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'You are not a member of this room' });
+      return;
+    }
+    socket.join(`room:${roomId}`);
+    if (typeof acknowledge === 'function') acknowledge({ ok: true });
+  });
+
+  socket.on('scribble:join', async (payload = {}, acknowledge) => {
+    const roomId = parseRoomId(payload.roomId);
+    if (!roomId || !(await isRoomMember(roomId, socket.data.userId))) {
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'You are not a member of this room' });
+      return;
+    }
+    if (socket.data.scribbleRoom) leaveScribble(socket);
+    try {
+      const [users] = await pool.query(
+        'SELECT user_id, display_name FROM users WHERE user_id = ? LIMIT 1',
+        [socket.data.userId]
+      );
+      if (!users.length) {
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Your account was not found' });
+        return;
+      }
+      const game = getScribbleGame(roomId);
+      const previous = game.players.get(Number(socket.data.userId));
+      game.players.set(Number(socket.data.userId), {
+        userId: Number(socket.data.userId),
+        displayName: users[0].display_name,
+        score: previous?.score || 0,
+      });
+      socket.data.scribbleRoom = roomId;
+      socket.join(`scribble:${roomId}`);
+      sendScribbleState(roomId);
+      if (typeof acknowledge === 'function') acknowledge({ ok: true });
+    } catch (err) {
+      console.error('Could not join Scribble game:', err.message);
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Could not join the game' });
+    }
+  });
+
+  socket.on('scribble:start', (payload = {}, acknowledge) => {
+    const roomId = parseRoomId(payload.roomId);
+    const game = roomId && scribbleGames.get(roomId);
+    if (!game || socket.data.scribbleRoom !== roomId || !game.players.has(Number(socket.data.userId))) {
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Join the room game first' });
+      return;
+    }
+    if (game.players.size < 2) {
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Invite at least one more room member to start' });
+      return;
+    }
+    if (game.phase === 'waiting') startScribbleRound(roomId);
+    if (typeof acknowledge === 'function') acknowledge({ ok: true });
+  });
+
+  socket.on('scribble:stroke', (payload = {}) => {
+    const roomId = parseRoomId(payload.roomId);
+    const game = roomId && scribbleGames.get(roomId);
+    const strokeId = typeof payload.strokeId === 'string' ? payload.strokeId.slice(0, 80) : '';
+    const color = typeof payload.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(payload.color)
+      ? payload.color
+      : '#2D1A45';
+    const width = Math.min(Math.max(Number(payload.width) || 4, 1), 18);
+    const rawPoints = Array.isArray(payload.points) ? payload.points.slice(0, 200) : [];
+    if (!game || socket.data.scribbleRoom !== roomId || game.phase !== 'drawing' ||
+        game.drawerId !== Number(socket.data.userId) || !strokeId || rawPoints.length === 0) return;
+    const points = rawPoints.filter((point) => point &&
+      Number.isFinite(Number(point.x)) && Number(point.x) >= 0 && Number(point.x) <= 1 &&
+      Number.isFinite(Number(point.y)) && Number(point.y) >= 0 && Number(point.y) <= 1)
+      .map((point) => ({ x: Number(point.x), y: Number(point.y) }));
+    if (points.length === 0) return;
+    const stroke = { strokeId, color, width, points };
+    const index = game.strokes.findIndex((item) => item.strokeId === strokeId);
+    if (index < 0) game.strokes.push(stroke);
+    else game.strokes[index] = stroke;
+    if (game.strokes.length > 500) game.strokes.shift();
+    socket.to(`scribble:${roomId}`).emit('scribble:stroke', stroke);
+  });
+
+  socket.on('scribble:clear', (payload = {}) => {
+    const roomId = parseRoomId(payload.roomId);
+    const game = roomId && scribbleGames.get(roomId);
+    if (!game || socket.data.scribbleRoom !== roomId || game.drawerId !== Number(socket.data.userId)) return;
+    game.strokes = [];
+    io.to(`scribble:${roomId}`).emit('scribble:clear', {});
+  });
+
+  socket.on('scribble:guess', (payload = {}, acknowledge) => {
+    const roomId = parseRoomId(payload.roomId);
+    const game = roomId && scribbleGames.get(roomId);
+    const player = game?.players.get(Number(socket.data.userId));
+    const guess = typeof payload.guess === 'string' ? payload.guess.trim().slice(0, 80) : '';
+    if (!game || socket.data.scribbleRoom !== roomId || game.phase !== 'drawing' ||
+        !player || game.drawerId === player.userId || !guess) {
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'You cannot guess right now' });
+      return;
+    }
+    const correct = guess.toLocaleLowerCase() === String(game.word).toLocaleLowerCase();
+    if (correct && !game.guessed.has(player.userId)) {
+      game.guessed.add(player.userId);
+      player.score += 10;
+    }
+    io.to(`scribble:${roomId}`).emit('scribble:guess', {
+      displayName: player.displayName,
+      guess: correct ? null : guess,
+      correct,
+    });
+    if (correct) sendScribbleState(roomId);
+    if (typeof acknowledge === 'function') acknowledge({ ok: true, correct });
+
+    const guessers = game.players.size - 1;
+    if (correct && game.guessed.size >= guessers) {
+      if (game.timer) clearTimeout(game.timer);
+      io.to(`scribble:${roomId}`).emit('scribble:round-ended', { word: game.word });
+      game.timer = setTimeout(() => startScribbleRound(roomId, true), 2500);
+    }
+  });
+
+  socket.on('scribble:leave', () => leaveScribble(socket));
+
+  socket.on('call:invite', async (payload = {}, acknowledge) => {
+    const roomId = parseRoomId(payload.roomId);
+    if (!roomId || !(await isRoomMember(roomId, socket.data.userId))) {
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'You are not a member of this room' });
+      return;
+    }
+    try {
+      const [roomRows] = await pool.query('SELECT room_name FROM rooms WHERE room_id = ? LIMIT 1', [roomId]);
+      const [memberRows] = await pool.query(
+        `SELECT u.user_id FROM room_members rm JOIN users u ON u.user_id = rm.user_id
+          WHERE rm.room_id = ?`, [roomId]
+      );
+      const [activeCalls] = await pool.query(
+        `SELECT call_id FROM call_sessions WHERE room_id = ?
+          AND call_status IN ('ringing', 'active')
+          ORDER BY created_at DESC LIMIT 1`, [roomId]
+      );
+      let callId;
+      if (activeCalls.length) {
+        callId = activeCalls[0].call_id;
+      } else {
+        const [created] = await pool.query(
+          'INSERT INTO call_sessions (room_id, started_by) VALUES (?, ?)', [roomId, socket.data.userId]
+        );
+        callId = created.insertId;
+      }
+      const [existingParticipants] = await pool.query(
+        'SELECT user_id, call_status FROM call_participants WHERE call_id = ?', [callId]
+      );
+      const existingIds = new Set(existingParticipants.map((row) => Number(row.user_id)));
+      const newParticipants = memberRows
+        .filter((member) => !existingIds.has(Number(member.user_id)))
+        .map((member) => [callId, member.user_id]);
+      if (newParticipants.length) {
+        await pool.query(
+          `INSERT INTO call_participants (call_id, user_id) VALUES ${newParticipants.map(() => '(?, ?)').join(', ')}`,
+          newParticipants.flat()
+        );
+      }
+      const callerState = existingParticipants.find(
+        (row) => Number(row.user_id) === Number(socket.data.userId)
+      );
+      if (callerState?.call_status === 'left') {
+        await pool.query(
+          `UPDATE call_participants SET call_status = 'accepted',
+                  accepted_at = COALESCE(accepted_at, NOW()), joined_at = NULL, left_at = NULL
+            WHERE call_id = ? AND user_id = ?`, [callId, socket.data.userId]
+        );
+      }
+      const [participantStates] = await pool.query(
+        'SELECT user_id, call_status FROM call_participants WHERE call_id = ?', [callId]
+      );
+      const statusByUser = new Map(participantStates.map((row) => [Number(row.user_id), row.call_status]));
+      const [callerRows] = await pool.query(
+        'SELECT display_name, huddle_id FROM users WHERE user_id = ? LIMIT 1', [socket.data.userId]
+      );
+      let inviteeCount = 0;
+      for (const member of memberRows) {
+        if (Number(member.user_id) === Number(socket.data.userId)) continue;
+        if (statusByUser.get(Number(member.user_id)) !== 'invited') continue;
+        io.to(`user:${member.user_id}`).emit('call:incoming', {
+          callId,
+          roomId,
+          roomName: roomRows[0]?.room_name || 'Huddle room',
+          callerName: callerRows[0]?.display_name || 'Room member',
+          callerHuddleId: callerRows[0]?.huddle_id || '',
+        });
+        inviteeCount += 1;
+      }
+      if (typeof acknowledge === 'function') acknowledge({
+        ok: true,
+        callId,
+        inviteeCount,
+      });
+    } catch (err) {
+      console.error('Create call invite error:', err);
+      if (typeof acknowledge === 'function') acknowledge({
+        ok: false,
+        error: err.code === 'ER_NO_SUCH_TABLE'
+          ? 'Run backend/sql/huddle_rooms_collaboration.sql in MySQL Workbench first'
+          : 'Could not create the call invitation',
+      });
+    }
+  });
+
+  socket.on('call:respond', async (payload = {}, acknowledge) => {
+    const callId = parseRoomId(payload.callId);
+    const accept = payload.accept === true;
+    if (!callId) {
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Invalid call' });
+      return;
+    }
+    try {
+      const [rows] = await pool.query(
+        `SELECT cs.room_id, cs.started_by, cp.call_status
+           FROM call_sessions cs JOIN call_participants cp ON cp.call_id = cs.call_id
+          WHERE cs.call_id = ? AND cp.user_id = ? AND cs.call_status IN ('ringing', 'active') LIMIT 1`,
+        [callId, socket.data.userId]
+      );
+      if (!rows.length) {
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'This call is no longer available' });
+        return;
+      }
+      if (accept) {
+        await pool.query(
+          `UPDATE call_participants SET call_status = 'accepted', accepted_at = COALESCE(accepted_at, NOW())
+            WHERE call_id = ? AND user_id = ? AND call_status = 'invited'`,
+          [callId, socket.data.userId]
+        );
+        io.to(`user:${rows[0].started_by}`).emit('call:invite-response', {
+          callId, userId: socket.data.userId, status: 'accepted',
+        });
+      } else {
+        await pool.query(
+          `UPDATE call_participants SET call_status = 'declined', left_at = NOW()
+            WHERE call_id = ? AND user_id = ? AND call_status = 'invited'`,
+          [callId, socket.data.userId]
+        );
+        io.to(`user:${rows[0].started_by}`).emit('call:invite-response', {
+          callId, userId: socket.data.userId, status: 'declined',
+        });
+      }
+      if (typeof acknowledge === 'function') acknowledge({ ok: true, roomId: rows[0].room_id });
+    } catch (err) {
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Could not update the call' });
+    }
+  });
+
+  socket.on('call:cancel', async (payload = {}) => {
+    const callId = parseRoomId(payload.callId);
+    if (!callId) return;
+    try {
+      const [calls] = await pool.query(
+        `SELECT room_id FROM call_sessions
+          WHERE call_id = ? AND started_by = ? AND answered_at IS NULL
+            AND call_status = 'ringing' LIMIT 1`, [callId, socket.data.userId]
+      );
+      if (!calls.length) return;
+      await pool.query(
+        `UPDATE call_sessions SET call_status = 'cancelled', ended_at = NOW()
+          WHERE call_id = ? AND answered_at IS NULL AND call_status = 'ringing'`, [callId]
+      );
+      await pool.query(
+        `UPDATE call_participants SET call_status = IF(user_id = ?, 'left', 'missed')
+          WHERE call_id = ? AND call_status IN ('invited', 'accepted') AND joined_at IS NULL`,
+        [socket.data.userId, callId]
+      );
+      io.to(`room:${calls[0].room_id}`).emit('call:ended', { callId, status: 'cancelled' });
+    } catch (err) {
+      console.error('Cancel call error:', err.message);
+    }
+  });
+
   socket.on('watch:join', async (payload = {}, acknowledge) => {
     const roomId = parseRoomId(payload.roomId);
     if (!roomId || !(await isRoomMember(roomId, socket.data.userId))) {
@@ -1935,9 +2901,27 @@ io.on('connection', (socket) => {
       return;
     }
 
+    const callId = parseRoomId(payload.callId);
+    if (!callId) {
+      socket.emit('call:error', { error: 'Call invitation is missing. Start a new call from the room.' });
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Invalid call invitation' });
+      return;
+    }
+    const [callRows] = await pool.query(
+      `SELECT cs.call_status, cp.call_status AS participant_status
+         FROM call_sessions cs JOIN call_participants cp ON cp.call_id = cs.call_id
+        WHERE cs.call_id = ? AND cs.room_id = ? AND cp.user_id = ? LIMIT 1`,
+      [callId, roomId, socket.data.userId]
+    );
+    if (!callRows.length || !['ringing', 'active'].includes(callRows[0].call_status) ||
+        !['invited', 'accepted'].includes(callRows[0].participant_status)) {
+      socket.emit('call:error', { error: 'This call invitation has expired' });
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'This call invitation has expired' });
+      return;
+    }
+
     if (socket.data.callRoom) {
-      socket.to(socket.data.callRoom).emit('call:peer-left', { peerId: socket.id });
-      socket.leave(socket.data.callRoom);
+      await leaveCall(socket);
     }
 
     const [users] = await pool.query(
@@ -1962,11 +2946,28 @@ io.on('connection', (socket) => {
       huddleId: user.huddle_id,
     };
     socket.data.callRoom = roomName;
+    socket.data.callId = callId;
     socket.join(roomName);
+    await pool.query(
+      `UPDATE call_participants SET call_status = 'accepted',
+              accepted_at = COALESCE(accepted_at, NOW()), joined_at = NOW(), left_at = NULL
+        WHERE call_id = ? AND user_id = ?`, [callId, socket.data.userId]
+    );
+    const [acceptedRows] = await pool.query(
+      `SELECT COUNT(*) AS count FROM call_participants
+        WHERE call_id = ? AND call_status = 'accepted' AND joined_at IS NOT NULL AND left_at IS NULL`, [callId]
+    );
+    if (Number(acceptedRows[0].count) >= 2) {
+      await pool.query(
+        `UPDATE call_sessions SET call_status = 'active', answered_at = COALESCE(answered_at, NOW())
+          WHERE call_id = ? AND call_status IN ('ringing', 'active')`, [callId]
+      );
+    }
     socket.to(roomName).emit('call:peer-joined', {
       peerId: socket.id,
       user: socket.data.user,
     });
+    io.to(`room:${roomId}`).emit('call:status', { callId, status: 'active', participantCount: Number(acceptedRows[0].count) });
     socket.emit('call:joined', { ok: true, selfId: socket.id, peers });
     if (typeof acknowledge === 'function') {
       acknowledge({ ok: true, selfId: socket.id, peers });
@@ -1984,20 +2985,16 @@ io.on('connection', (socket) => {
   });
 
   socket.on('call:leave', () => {
-    if (!socket.data.callRoom) return;
-    socket.to(socket.data.callRoom).emit('call:peer-left', { peerId: socket.id });
-    socket.leave(socket.data.callRoom);
-    socket.data.callRoom = null;
+    leaveCall(socket);
   });
 
   socket.on('disconnect', () => {
-    if (socket.data.callRoom) {
-      socket.to(socket.data.callRoom).emit('call:peer-left', { peerId: socket.id });
-    }
+    leaveCall(socket);
+    leaveScribble(socket);
   });
 });
 
 // 0.0.0.0 = accept connections from other devices on the Wi-Fi (your phone)
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Huddle backend running on port ${PORT}`);
+  console.log(`Huddle backend ${backendBuild} running on port ${PORT}`);
 });

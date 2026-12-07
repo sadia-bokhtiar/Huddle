@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/room.dart';
 import 'auth_service.dart';
+import 'graphql_service.dart';
 
 class RoomService {
   static Future<Map<String, String>> _headers() async {
@@ -48,6 +49,107 @@ class RoomService {
           .toList();
     }
     throw _errorFrom(response, 'Could not load call network settings');
+  }
+
+  // ---------- room calls, events and shared exploration ----------
+
+  static Future<Map<String, dynamic>> _getRoomFeature(String path) async {
+    final response = await http.get(_uri(path), headers: await _headers());
+    if (response.statusCode == 200) {
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    }
+    throw _errorFrom(response, 'Could not load room details');
+  }
+
+  static Future<Map<String, dynamic>> _postRoomFeature(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    final response = await http.post(
+      _uri(path),
+      headers: await _headers(),
+      body: jsonEncode(body),
+    );
+    if (response.statusCode == 200 || response.statusCode == 201) {
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    }
+    throw _errorFrom(response, 'Could not save room details');
+  }
+
+  static Future<Map<String, dynamic>> _putRoomFeature(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    final response = await http.put(
+      _uri(path),
+      headers: await _headers(),
+      body: jsonEncode(body),
+    );
+    if (response.statusCode == 200) {
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    }
+    throw _errorFrom(response, 'Could not update room details');
+  }
+
+  static Future<List<Map<String, dynamic>>> fetchCallHistory(int roomId) async {
+    final data = await _getRoomFeature('/rooms/$roomId/calls');
+    return (data['calls'] as List? ?? const [])
+        .map((row) => Map<String, dynamic>.from(row as Map))
+        .toList();
+  }
+
+  static Future<List<Map<String, dynamic>>> fetchRoomEvents(int roomId) async {
+    final data = await _getRoomFeature('/rooms/$roomId/events');
+    return (data['events'] as List? ?? const [])
+        .map((row) => Map<String, dynamic>.from(row as Map))
+        .toList();
+  }
+
+  static Future<Map<String, dynamic>> createRoomEvent({
+    required int roomId,
+    required String title,
+    required String description,
+    required DateTime startsAt,
+  }) => _postRoomFeature('/rooms/$roomId/events', {
+    'title': title,
+    'description': description,
+    'startsAt': startsAt.toUtc().toIso8601String(),
+  });
+
+  static Future<Map<String, dynamic>?> fetchExploration(int roomId) async {
+    final data = await _getRoomFeature('/rooms/$roomId/exploration');
+    final session = data['session'];
+    return session == null ? null : Map<String, dynamic>.from(session as Map);
+  }
+
+  static Future<Map<String, dynamic>> startExploration({
+    required int roomId,
+    required String placeName,
+    required double latitude,
+    required double longitude,
+    required double zoom,
+  }) async {
+    final data = await _postRoomFeature('/rooms/$roomId/exploration', {
+      'placeName': placeName,
+      'latitude': latitude,
+      'longitude': longitude,
+      'zoom': zoom,
+    });
+    return Map<String, dynamic>.from(data['session'] as Map);
+  }
+
+  static Future<void> updateExploration({
+    required int roomId,
+    required int explorationId,
+    required double latitude,
+    required double longitude,
+    required double zoom,
+  }) async {
+    await _putRoomFeature('/rooms/$roomId/exploration/$explorationId', {
+      'latitude': latitude,
+      'longitude': longitude,
+      'zoom': zoom,
+    });
   }
 
   // ---------- rooms ----------
@@ -137,6 +239,17 @@ class RoomService {
     }
 
     throw _errorFrom(response, 'Could not send the message');
+  }
+
+  static Future<void> deleteMessage(int roomId, int messageId) async {
+    await GraphQlService.execute(
+      r'''
+      mutation DeleteRoomMessage($roomId: Int!, $messageId: Int!) {
+        deleteRoomMessage(roomId: $roomId, messageId: $messageId)
+      }
+      ''',
+      variables: {'roomId': roomId, 'messageId': messageId},
+    );
   }
 
   // ---------- members ----------

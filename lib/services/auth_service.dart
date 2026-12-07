@@ -20,9 +20,17 @@ class VerificationRequiredException implements Exception {
 }
 
 class AuthService {
+  static const _configuredBaseUrl = String.fromEnvironment(
+    'HUDDLE_API_BASE_URL',
+    defaultValue: '',
+  );
+
   // Chrome and desktop use the backend on this computer. A physical Android
   // phone reaches the same backend over Wi-Fi using the computer's LAN IP.
   static String get baseUrl {
+    if (_configuredBaseUrl.trim().isNotEmpty) {
+      return _configuredBaseUrl.trim().replaceFirst(RegExp(r'/$'), '');
+    }
     if (kIsWeb ||
         defaultTargetPlatform == TargetPlatform.windows ||
         defaultTargetPlatform == TargetPlatform.macOS ||
@@ -56,9 +64,7 @@ class AuthService {
     };
   }
 
-  static Map<String, dynamic> _decodeResponse(
-    http.Response response,
-  ) {
+  static Map<String, dynamic> _decodeResponse(http.Response response) {
     final data = jsonDecode(response.body);
 
     if (data is Map<String, dynamic>) {
@@ -158,10 +164,7 @@ class AuthService {
     final response = await http.post(
       Uri.parse('$baseUrl/login'),
       headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'email': email,
-        'password': password,
-      }),
+      body: jsonEncode({'email': email, 'password': password}),
     );
 
     final data = _decodeResponse(response);
@@ -173,9 +176,7 @@ class AuthService {
 
     if ((response.statusCode == 403 || response.statusCode == 429) &&
         data['needsVerification'] == true) {
-      throw VerificationRequiredException(
-        data['email'] as String? ?? email,
-      );
+      throw VerificationRequiredException(data['email'] as String? ?? email);
     }
 
     throw Exception(data['error'] ?? 'Login failed');
@@ -286,9 +287,7 @@ class AuthService {
 
     final rooms = data['rooms'] as List<dynamic>;
 
-    return rooms
-        .map((room) => Map<String, dynamic>.from(room))
-        .toList();
+    return rooms.map((room) => Map<String, dynamic>.from(room)).toList();
   }
 
   // ---------------------------------------------------------------
@@ -307,22 +306,16 @@ class AuthService {
     int limit = 20,
     int? before,
   }) async {
-    final queryParameters = <String, String>{
-      'limit': limit.toString(),
-    };
+    final queryParameters = <String, String>{'limit': limit.toString()};
 
     if (before != null) {
       queryParameters['before'] = before.toString();
     }
 
-    final uri = Uri.parse(
-      '$baseUrl/rooms/$roomId/messages',
-    ).replace(queryParameters: queryParameters);
+    final uri = Uri.parse('$baseUrl/rooms/$roomId/messages')
+        .replace(queryParameters: queryParameters);
 
-    final response = await http.get(
-      uri,
-      headers: await _authHeaders(),
-    );
+    final response = await http.get(uri, headers: await _authHeaders());
 
     final data = _decodeResponse(response);
     _checkResponse(response, data);
@@ -345,9 +338,7 @@ class AuthService {
     final response = await http.post(
       Uri.parse('$baseUrl/rooms/$roomId/messages'),
       headers: await _authHeaders(),
-      body: jsonEncode({
-        'message': message,
-      }),
+      body: jsonEncode({'message': message}),
     );
 
     final data = _decodeResponse(response);

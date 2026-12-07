@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/post.dart';
 import 'auth_service.dart';
+import 'graphql_service.dart';
 
 class PostService {
   static Future<Map<String, String>> _headers() async {
@@ -134,29 +135,73 @@ class PostService {
   }
 
   static Future<List<PostComment>> fetchComments(int postId) async {
-    final response = await http.get(
-      Uri.parse('${AuthService.baseUrl}/posts/$postId/comments'),
-      headers: await _headers(),
+    final data = await GraphQlService.execute(
+      r'''
+      query Comments($postId: Int!) {
+        comments(postId: $postId) {
+          commentId content createdAt
+          author { userId displayName huddleId }
+        }
+      }
+      ''',
+      variables: {'postId': postId},
     );
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      return (data['comments'] as List)
-          .map((item) => PostComment.fromJson(item as Map<String, dynamic>))
-          .toList();
-    }
-    throw _errorFrom(response, 'Could not load comments');
+    return (data['comments'] as List)
+        .map(
+          (item) =>
+              PostComment.fromJson(Map<String, dynamic>.from(item as Map)),
+        )
+        .toList();
   }
 
   static Future<PostComment> addComment(int postId, String content) async {
-    final response = await http.post(
-      Uri.parse('${AuthService.baseUrl}/posts/$postId/comments'),
-      headers: await _headers(),
-      body: jsonEncode({'content': content}),
+    final data = await GraphQlService.execute(
+      r'''
+      mutation AddComment($postId: Int!, $content: String!) {
+        addComment(postId: $postId, content: $content) {
+          commentId content createdAt
+          author { userId displayName huddleId }
+        }
+      }
+      ''',
+      variables: {'postId': postId, 'content': content},
     );
-    if (response.statusCode == 201) {
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      return PostComment.fromJson(data['comment'] as Map<String, dynamic>);
+    return PostComment.fromJson(
+      Map<String, dynamic>.from(data['addComment'] as Map),
+    );
+  }
+
+  static Future<void> deleteComment(int postId, int commentId) async {
+    await GraphQlService.execute(
+      r'''
+      mutation DeleteComment($postId: Int!, $commentId: Int!) {
+        deleteComment(postId: $postId, commentId: $commentId)
+      }
+      ''',
+      variables: {'postId': postId, 'commentId': commentId},
+    );
+  }
+
+  static Future<Map<String, dynamic>> fetchRating(int postId) async {
+    final response = await http.get(
+      Uri.parse('${AuthService.baseUrl}/posts/$postId/rating'),
+      headers: await _headers(),
+    );
+    if (response.statusCode == 200) {
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
     }
-    throw _errorFrom(response, 'Could not save your comment');
+    throw _errorFrom(response, 'Could not load post ratings');
+  }
+
+  static Future<Map<String, dynamic>> ratePost(int postId, int rating) async {
+    final response = await http.put(
+      Uri.parse('${AuthService.baseUrl}/posts/$postId/rating'),
+      headers: await _headers(),
+      body: jsonEncode({'rating': rating}),
+    );
+    if (response.statusCode == 200) {
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    }
+    throw _errorFrom(response, 'Could not save your rating');
   }
 }

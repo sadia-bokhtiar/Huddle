@@ -1,8 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import '../models/room.dart';
 import '../services/auth_service.dart';
+import '../services/room_realtime_service.dart';
+import '../services/room_service.dart';
 import 'feed_section.dart';
 import 'login_screen.dart';
+import 'room_events_screen.dart';
+import 'room_explore_screen.dart';
+import 'room_call_screen.dart';
+import 'room_scribble_screen.dart';
 import 'rooms_page.dart';
 
 const Color lavender = Color(0xFF63349B);
@@ -20,11 +29,7 @@ class HomeScreen extends StatefulWidget {
   final String? name;
   final String? huddleId;
 
-  const HomeScreen({
-    super.key,
-    this.name,
-    this.huddleId,
-  });
+  const HomeScreen({super.key, this.name, this.huddleId});
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -32,6 +37,123 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int _selectedIndex = 0;
+  RoomRealtimeService? _liveCalls;
+  final Set<int> _seenIncomingCalls = {};
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_connectCallNotifications());
+  }
+
+  Future<void> _connectCallNotifications() async {
+    try {
+      final live = await RoomRealtimeService.connect(
+        listeners: {
+          'call:incoming': _showIncomingCall,
+          'call:invite-response': _showCallResponse,
+        },
+      );
+      if (!mounted) {
+        live.dispose();
+        return;
+      }
+      _liveCalls = live;
+    } catch (_) {
+      // This live connection is optional for browsing; calls show a clear error
+      // when the user tries to start one if the backend is offline.
+    }
+  }
+
+  void _showCallResponse(dynamic raw) {
+    if (!mounted || raw is! Map) return;
+    final data = Map<String, dynamic>.from(raw);
+    final status = data['status'] == 'accepted'
+        ? 'accepted the call'
+        : 'declined the call';
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text('A room member $status.')));
+  }
+
+  Future<void> _showIncomingCall(dynamic raw) async {
+    if (!mounted || raw is! Map) return;
+    final data = Map<String, dynamic>.from(raw);
+    final callId = (data['callId'] as num?)?.toInt();
+    final roomId = (data['roomId'] as num?)?.toInt();
+    if (callId == null || roomId == null || !_seenIncomingCalls.add(callId)) {
+      return;
+    }
+    final caller = data['callerName']?.toString() ?? 'A room member';
+    final roomName = data['roomName']?.toString() ?? 'a Huddle room';
+    final accept = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        icon: const CircleAvatar(
+          radius: 28,
+          backgroundColor: lavenderLight,
+          child: Icon(Icons.video_call_rounded, color: lavender, size: 30),
+        ),
+        title: const Text('Incoming room call'),
+        content: Text('$caller is calling you in $roomName.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Decline'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            icon: const Icon(Icons.call_rounded),
+            label: const Text('Join call'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (accept != true) {
+      _liveCalls?.emit('call:respond', {'callId': callId, 'accept': false});
+      return;
+    }
+    try {
+      final rooms = await RoomService.fetchRooms();
+      if (!mounted) return;
+      RoomData? selectedRoom;
+      for (final candidate in rooms) {
+        if (candidate.id == roomId) {
+          selectedRoom = candidate;
+          break;
+        }
+      }
+      if (selectedRoom == null) {
+        _liveCalls?.emit('call:respond', {'callId': callId, 'accept': false});
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('This room is no longer available to you.'),
+          ),
+        );
+        return;
+      }
+      if (!mounted) return;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          settings: const RouteSettings(name: RoomCallScreen.routeName),
+          builder: (_) => RoomCallScreen(room: selectedRoom!, callId: callId),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not open the call: $error')),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _liveCalls?.dispose();
+    super.dispose();
+  }
 
   String get _displayName {
     final value = widget.name?.trim() ?? '';
@@ -56,6 +178,165 @@ class _HomeScreenState extends State<HomeScreen> {
       MaterialPageRoute(builder: (_) => const LoginScreen()),
       (route) => false,
     );
+  }
+
+  Future<RoomData?> _pickRoomFor(String feature) async {
+    try {
+      final rooms = await RoomService.fetchRooms();
+      if (!mounted) return null;
+      if (rooms.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Join or create a room before opening $feature.'),
+          ),
+        );
+        return null;
+      }
+      return await showModalBottomSheet<RoomData>(
+        context: context,
+        backgroundColor: cream,
+        showDragHandle: true,
+        builder: (sheetContext) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(6, 4, 6, 12),
+                child: Text(
+                  'Choose a room for $feature',
+                  style: const TextStyle(
+                    color: ink,
+                    fontSize: 19,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              ...rooms.map(
+                (room) => Card(
+                  color: Colors.white,
+                  elevation: 0,
+                  child: ListTile(
+                    leading: const CircleAvatar(
+                      backgroundColor: lavenderLight,
+                      child: Icon(Icons.groups_rounded, color: lavender),
+                    ),
+                    title: Text(
+                      room.name,
+                      style: const TextStyle(
+                        color: ink,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    subtitle: Text(
+                      '${room.memberCount} members · ${room.type}',
+                      style: const TextStyle(color: muted),
+                    ),
+                    trailing: const Icon(
+                      Icons.chevron_right_rounded,
+                      color: muted,
+                    ),
+                    onTap: () => Navigator.pop(sheetContext, room),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error.toString().replaceFirst('Exception: ', '')),
+          ),
+        );
+      }
+      return null;
+    }
+  }
+
+  Future<void> _openExploreModePicker() async {
+    final mode = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: cream,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 0, 18, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Explore the world',
+                  style: TextStyle(
+                    color: ink,
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Go solo or let everyone in a room explore the same map.',
+                  style: TextStyle(color: muted),
+                ),
+              ),
+              const SizedBox(height: 14),
+              ListTile(
+                leading: const CircleAvatar(
+                  backgroundColor: mint,
+                  child: Icon(Icons.person_pin_circle_rounded, color: ink),
+                ),
+                title: const Text('Explore by myself'),
+                subtitle: const Text('A private map for you'),
+                onTap: () => Navigator.pop(sheetContext, 'solo'),
+              ),
+              ListTile(
+                leading: const CircleAvatar(
+                  backgroundColor: lavenderLight,
+                  child: Icon(Icons.groups_rounded, color: lavender),
+                ),
+                title: const Text('Explore with a room'),
+                subtitle: const Text(
+                  'Room members see the same place and map position',
+                ),
+                onTap: () => Navigator.pop(sheetContext, 'room'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || mode == null) return;
+    if (mode == 'solo') {
+      Navigator.of(context)
+          .push(MaterialPageRoute(builder: (_) => const RoomExploreScreen()));
+      return;
+    }
+    final room = await _pickRoomFor('world explore');
+    if (room == null || !mounted) return;
+    Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => RoomExploreScreen(room: room)));
+  }
+
+  Future<void> _openRoomEventPicker() async {
+    final room = await _pickRoomFor('room events');
+    if (room == null || !mounted) return;
+    Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => RoomEventsScreen(room: room)));
+  }
+
+  Future<void> _openScribblePicker() async {
+    final room = await _pickRoomFor('Scribble Party');
+    if (room == null || !mounted) return;
+    Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => RoomScribbleScreen(room: room)));
   }
 
   @override
@@ -133,13 +414,8 @@ class _HomeScreenState extends State<HomeScreen> {
             radius: 21,
             backgroundColor: peachLight,
             child: Text(
-              _displayName.isNotEmpty
-                  ? _displayName[0].toUpperCase()
-                  : 'H',
-              style: const TextStyle(
-                color: ink,
-                fontWeight: FontWeight.bold,
-              ),
+              _displayName.isNotEmpty ? _displayName[0].toUpperCase() : 'H',
+              style: const TextStyle(color: ink, fontWeight: FontWeight.bold),
             ),
           ),
         ],
@@ -181,10 +457,7 @@ class _HomeScreenState extends State<HomeScreen> {
       padding: const EdgeInsets.all(23),
       decoration: BoxDecoration(
         gradient: const LinearGradient(
-          colors: [
-            Color(0xFFE9E1FF),
-            Color(0xFFFFE2D2),
-          ],
+          colors: [Color(0xFFE9E1FF), Color(0xFFFFE2D2)],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
@@ -194,10 +467,7 @@ class _HomeScreenState extends State<HomeScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
-            padding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 7,
-            ),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
             decoration: BoxDecoration(
               color: Colors.white.withValues(alpha: 0.75),
               borderRadius: BorderRadius.circular(30),
@@ -226,11 +496,7 @@ class _HomeScreenState extends State<HomeScreen> {
           const SizedBox(height: 10),
           const Text(
             'Share stories, watch together and make memories.',
-            style: TextStyle(
-              fontSize: 14,
-              color: ink,
-              height: 1.5,
-            ),
+            style: TextStyle(fontSize: 14, color: ink, height: 1.5),
           ),
           const SizedBox(height: 20),
           FilledButton.icon(
@@ -242,10 +508,7 @@ class _HomeScreenState extends State<HomeScreen> {
             style: FilledButton.styleFrom(
               backgroundColor: ink,
               foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(
-                horizontal: 18,
-                vertical: 14,
-              ),
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
             ),
           ),
         ],
@@ -305,18 +568,12 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           child: const Row(
             children: [
-              Icon(
-                Icons.tips_and_updates_outlined,
-                color: lavender,
-              ),
+              Icon(Icons.tips_and_updates_outlined, color: lavender),
               SizedBox(width: 12),
               Expanded(
                 child: Text(
                   'You’re all caught up for now. New updates will appear here.',
-                  style: TextStyle(
-                    color: muted,
-                    height: 1.4,
-                  ),
+                  style: TextStyle(color: muted, height: 1.4),
                 ),
               ),
             ],
@@ -338,9 +595,7 @@ class _HomeScreenState extends State<HomeScreen> {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(21),
-        border: Border.all(
-          color: const Color(0xFFEDE7F1),
-        ),
+        border: Border.all(color: const Color(0xFFEDE7F1)),
       ),
       child: Row(
         children: [
@@ -368,10 +623,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(height: 5),
                 Text(
                   subtitle,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: muted,
-                  ),
+                  style: const TextStyle(fontSize: 12, color: muted),
                 ),
               ],
             ),
@@ -385,301 +637,305 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-Widget _buildProfilePage() {
-  return Scaffold(
-    backgroundColor: cream,
-    body: SafeArea(
-      child: ListView(
-        padding: const EdgeInsets.all(24),
-        children: [
-          const Text(
-            'Your Profile',
-            style: TextStyle(
-              color: ink,
-              fontSize: 28,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 24),
-
-          Center(
-            child: CircleAvatar(
-              radius: 48,
-              backgroundColor: lavender,
-              child: const Icon(
-                Icons.person_rounded,
-                size: 52,
+  Widget _buildProfilePage() {
+    return Scaffold(
+      backgroundColor: cream,
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            const Text(
+              'Your Profile',
+              style: TextStyle(
                 color: ink,
-              ),
-            ),
-          ),
-          const SizedBox(height: 14),
-
-          Center(
-            child: Text(
-              widget.name ?? 'Welcome to Huddle',
-              style: const TextStyle(
-                color: ink,
-                fontSize: 21,
+                fontSize: 28,
                 fontWeight: FontWeight.bold,
               ),
             ),
-          ),
-          const SizedBox(height: 6),
+            const SizedBox(height: 24),
 
-          Center(
-            child: Text(
-              widget.huddleId != null
-                  ? '@${widget.huddleId}'
-                  : 'Your space. Your people.',
-              style: const TextStyle(color: muted),
+            Center(
+              child: CircleAvatar(
+                radius: 48,
+                backgroundColor: lavender,
+                child: const Icon(Icons.person_rounded, size: 52, color: ink),
+              ),
             ),
-          ),
-          const SizedBox(height: 30),
+            const SizedBox(height: 14),
 
-          _profileOption(
-            Icons.edit_rounded,
-            'Edit profile',
-            'Update your profile information',
-            () => _showComingSoon('Edit profile'),
-          ),
-          _profileOption(
-            Icons.notifications_active_outlined,
-            'Notifications',
-            'Manage your notifications',
-            () => setState(() => _selectedIndex = 1),
-          ),
-          _profileOption(
-            Icons.lock_outline_rounded,
-            'Privacy',
-            'Privacy settings',
-            () => _showComingSoon('Privacy settings'),
-          ),
-          _profileOption(
-            Icons.settings_outlined,
-            'Settings',
-            'Customize your experience',
-            () => _showComingSoon('Settings'),
-          ),
-          _profileOption(
-            Icons.logout_rounded,
-            'Sign out',
-            'Log out of this device',
-            _signOut,
-          ),
-        ],
-      ),
-    ),
-  );
-}
+            Center(
+              child: Text(
+                widget.name ?? 'Welcome to Huddle',
+                style: const TextStyle(
+                  color: ink,
+                  fontSize: 21,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
 
-Widget _profileOption(
-  IconData icon,
-  String title,
-  String subtitle,
-  VoidCallback onTap,
-) {
-  return Card(
-    color: Colors.white,
-    elevation: 0,
-    margin: const EdgeInsets.only(bottom: 12),
-    shape: RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(16),
-    ),
-    child: ListTile(
-      contentPadding: const EdgeInsets.all(10),
-      leading: CircleAvatar(
-        backgroundColor: lavenderLight,
-        child: Icon(icon, color: ink),
-      ),
-      title: Text(
-        title,
-        style: const TextStyle(
-          color: ink,
-          fontWeight: FontWeight.w600,
+            Center(
+              child: Text(
+                widget.huddleId != null
+                    ? '@${widget.huddleId}'
+                    : 'Your space. Your people.',
+                style: const TextStyle(color: muted),
+              ),
+            ),
+            const SizedBox(height: 30),
+
+            _profileOption(
+              Icons.edit_rounded,
+              'Edit profile',
+              'Update your profile information',
+              () => _showComingSoon('Edit profile'),
+            ),
+            _profileOption(
+              Icons.notifications_active_outlined,
+              'Notifications',
+              'Manage your notifications',
+              () => setState(() => _selectedIndex = 1),
+            ),
+            _profileOption(
+              Icons.lock_outline_rounded,
+              'Privacy',
+              'Privacy settings',
+              () => _showComingSoon('Privacy settings'),
+            ),
+            _profileOption(
+              Icons.settings_outlined,
+              'Settings',
+              'Customize your experience',
+              () => _showComingSoon('Settings'),
+            ),
+            _profileOption(
+              Icons.logout_rounded,
+              'Sign out',
+              'Log out of this device',
+              _signOut,
+            ),
+          ],
         ),
       ),
-      subtitle: Text(
-        subtitle,
-        style: const TextStyle(color: muted, fontSize: 12),
+    );
+  }
+
+  Widget _profileOption(
+    IconData icon,
+    String title,
+    String subtitle,
+    VoidCallback onTap,
+  ) {
+    return Card(
+      color: Colors.white,
+      elevation: 0,
+      margin: const EdgeInsets.only(bottom: 12),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: ListTile(
+        contentPadding: const EdgeInsets.all(10),
+        leading: CircleAvatar(
+          backgroundColor: lavenderLight,
+          child: Icon(icon, color: ink),
+        ),
+        title: Text(
+          title,
+          style: const TextStyle(color: ink, fontWeight: FontWeight.w600),
+        ),
+        subtitle: Text(
+          subtitle,
+          style: const TextStyle(color: muted, fontSize: 12),
+        ),
+        trailing: const Icon(Icons.chevron_right_rounded, color: muted),
+        onTap: onTap,
       ),
-      trailing: const Icon(
-        Icons.chevron_right_rounded,
-        color: muted,
+    );
+  } // ==========================================
+  // PART 5B: FUN SCREEN
+  // Paste inside _HomeScreenState
+  // ==========================================
+
+  Widget _buildFunPage() {
+    final List<_FunData> funItems = [
+      _FunData(
+        'Explore the world',
+        'Pick a map together or wander on your own.',
+        Icons.public_rounded,
+        lavenderLight,
       ),
-      onTap: onTap,
-    ),
-  );
-}// ==========================================
-// PART 5B: FUN SCREEN
-// Paste inside _HomeScreenState
-// ==========================================
+      _FunData(
+        'Room events',
+        'Plan a watch party or hangout with a date picker.',
+        Icons.event_available_rounded,
+        mint,
+      ),
+      _FunData(
+        'Would You Rather?',
+        'Choose between two funny options.',
+        Icons.question_mark_rounded,
+        peachLight,
+      ),
+      _FunData(
+        'Icebreakers',
+        'Questions to get conversations started.',
+        Icons.chat_bubble_outline_rounded,
+        lavenderLight,
+      ),
+      _FunData(
+        'Quick Quiz',
+        'Challenge your friends.',
+        Icons.quiz_outlined,
+        mint,
+      ),
+      _FunData(
+        'Scribble Party',
+        'Draw a secret word while your room members race to guess it.',
+        Icons.draw_rounded,
+        lavenderLight,
+      ),
+      _FunData(
+        'Truth or Dare',
+        'Make your room more exciting.',
+        Icons.bolt_rounded,
+        butter,
+      ),
+    ];
 
-Widget _buildFunPage() {
-  final List<_FunData> funItems = [
-    _FunData(
-      'Would You Rather?',
-      'Choose between two funny options.',
-      Icons.question_mark_rounded,
-      peachLight,
-    ),
-    _FunData(
-      'Icebreakers',
-      'Questions to get conversations started.',
-      Icons.chat_bubble_outline_rounded,
-      lavenderLight,
-    ),
-    _FunData(
-      'Quick Quiz',
-      'Challenge your friends.',
-      Icons.quiz_outlined,
-      mint,
-    ),
-    _FunData(
-      'Truth or Dare',
-      'Make your room more exciting.',
-      Icons.bolt_rounded,
-      butter,
-    ),
-  ];
-
-  return Scaffold(
-    backgroundColor: cream,
-    body: SafeArea(
-      child: ListView(
-        padding: const EdgeInsets.all(22),
-        children: [
-          const Text(
-            'Let’s Have Fun',
-            style: TextStyle(
-              color: ink,
-              fontSize: 28,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Little games, bigger conversations.',
-            style: TextStyle(color: muted),
-          ),
-          const SizedBox(height: 24),
-
-          ...funItems.map((item) {
-            return Card(
-              color: Colors.white,
-              elevation: 0,
-              margin: const EdgeInsets.only(bottom: 14),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(18),
+    return Scaffold(
+      backgroundColor: cream,
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(22),
+          children: [
+            const Text(
+              'Let’s Have Fun',
+              style: TextStyle(
+                color: ink,
+                fontSize: 28,
+                fontWeight: FontWeight.bold,
               ),
-              child: ListTile(
-                contentPadding: const EdgeInsets.all(16),
-                leading: Container(
-                  width: 52,
-                  height: 52,
-                  decoration: BoxDecoration(
-                    color: item.color,
-                    borderRadius: BorderRadius.circular(15),
-                  ),
-                  child: Icon(
-                    item.icon,
-                    color: ink,
-                    size: 27,
-                  ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Little games, bigger conversations.',
+              style: TextStyle(color: muted),
+            ),
+            const SizedBox(height: 24),
+
+            ...funItems.map((item) {
+              return Card(
+                color: Colors.white,
+                elevation: 0,
+                margin: const EdgeInsets.only(bottom: 14),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(18),
                 ),
-                title: Text(
-                  item.title,
-                  style: const TextStyle(
-                    color: ink,
-                    fontWeight: FontWeight.bold,
+                child: ListTile(
+                  contentPadding: const EdgeInsets.all(16),
+                  leading: Container(
+                    width: 52,
+                    height: 52,
+                    decoration: BoxDecoration(
+                      color: item.color,
+                      borderRadius: BorderRadius.circular(15),
+                    ),
+                    child: Icon(item.icon, color: ink, size: 27),
                   ),
-                ),
-                subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 5),
-                  child: Text(
-                    item.description,
+                  title: Text(
+                    item.title,
                     style: const TextStyle(
-                      color: muted,
-                      fontSize: 12,
+                      color: ink,
+                      fontWeight: FontWeight.bold,
                     ),
                   ),
+                  subtitle: Padding(
+                    padding: const EdgeInsets.only(top: 5),
+                    child: Text(
+                      item.description,
+                      style: const TextStyle(color: muted, fontSize: 12),
+                    ),
+                  ),
+                  trailing: const Icon(
+                    Icons.arrow_forward_ios_rounded,
+                    color: muted,
+                    size: 16,
+                  ),
+                  onTap: () {
+                    if (item.title == 'Explore the world') {
+                      _openExploreModePicker();
+                    } else if (item.title == 'Room events') {
+                      _openRoomEventPicker();
+                    } else if (item.title == 'Scribble Party') {
+                      _openScribblePicker();
+                    } else {
+                      _showComingSoon(item.title);
+                    }
+                  },
                 ),
-                trailing: const Icon(
-                  Icons.arrow_forward_ios_rounded,
-                  color: muted,
-                  size: 16,
-                ),
-                onTap: () => _showComingSoon(item.title),
-              ),
-            );
-          }),
-        ],
-      ),
-    ),
-  );
-}// ==========================================
-// PART 5C: BOTTOM NAVIGATION
-// Paste inside _HomeScreenState
-// ==========================================
-
-Widget _buildBottomNavigation() {
-  return Container(
-    decoration: BoxDecoration(
-      color: Colors.white,
-      border: Border(
-        top: BorderSide(
-          color: ink.withValues(alpha: 0.07),
+              );
+            }),
+          ],
         ),
       ),
-    ),
-    child: SafeArea(
-      top: false,
-      child: BottomNavigationBar(
-        currentIndex: _selectedIndex,
-        onTap: (index) {
-          setState(() {
-            _selectedIndex = index;
-          });
-        },
-        type: BottomNavigationBarType.fixed,
-        backgroundColor: Colors.white,
-        selectedItemColor: ink,
-        unselectedItemColor: muted,
-        selectedFontSize: 11,
-        unselectedFontSize: 11,
-        elevation: 0,
-        items: const [
-          BottomNavigationBarItem(
-            icon: Icon(Icons.home_outlined),
-            activeIcon: Icon(Icons.home_rounded),
-            label: 'Home',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.notifications_none_rounded),
-            activeIcon: Icon(Icons.notifications_rounded),
-            label: 'Alerts',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.meeting_room_outlined),
-            activeIcon: Icon(Icons.meeting_room_rounded),
-            label: 'Rooms',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.celebration_outlined),
-            activeIcon: Icon(Icons.celebration_rounded),
-            label: 'Fun',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.person_outline_rounded),
-            activeIcon: Icon(Icons.person_rounded),
-            label: 'Profile',
-          ),
-        ],
-      ),
-    ),
-  );
-}
+    );
+  } // ==========================================
+  // PART 5C: BOTTOM NAVIGATION
+  // Paste inside _HomeScreenState
+  // ==========================================
 
+  Widget _buildBottomNavigation() {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        border: Border(top: BorderSide(color: ink.withValues(alpha: 0.07))),
+      ),
+      child: SafeArea(
+        top: false,
+        child: BottomNavigationBar(
+          currentIndex: _selectedIndex,
+          onTap: (index) {
+            setState(() {
+              _selectedIndex = index;
+            });
+          },
+          type: BottomNavigationBarType.fixed,
+          backgroundColor: Colors.white,
+          selectedItemColor: ink,
+          unselectedItemColor: muted,
+          selectedFontSize: 11,
+          unselectedFontSize: 11,
+          elevation: 0,
+          items: const [
+            BottomNavigationBarItem(
+              icon: Icon(Icons.home_outlined),
+              activeIcon: Icon(Icons.home_rounded),
+              label: 'Home',
+            ),
+            BottomNavigationBarItem(
+              icon: Icon(Icons.notifications_none_rounded),
+              activeIcon: Icon(Icons.notifications_rounded),
+              label: 'Alerts',
+            ),
+            BottomNavigationBarItem(
+              icon: Icon(Icons.meeting_room_outlined),
+              activeIcon: Icon(Icons.meeting_room_rounded),
+              label: 'Rooms',
+            ),
+            BottomNavigationBarItem(
+              icon: Icon(Icons.celebration_outlined),
+              activeIcon: Icon(Icons.celebration_rounded),
+              label: 'Fun',
+            ),
+            BottomNavigationBarItem(
+              icon: Icon(Icons.person_outline_rounded),
+              activeIcon: Icon(Icons.person_rounded),
+              label: 'Profile',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _FunData {

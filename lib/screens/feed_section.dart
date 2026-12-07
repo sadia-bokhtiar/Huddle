@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
 import '../models/post.dart';
+import '../services/auth_service.dart';
 import '../services/post_service.dart';
 import '../theme/app_colors.dart';
 
@@ -427,6 +428,50 @@ class _PostCard extends StatefulWidget {
 
 class _PostCardState extends State<_PostCard> {
   bool _reacting = false;
+  bool _ratingSaving = false;
+  double _ratingAverage = 0;
+  int _ratingCount = 0;
+  int? _myRating;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRating();
+  }
+
+  Future<void> _loadRating() async {
+    try {
+      final rating = await PostService.fetchRating(widget.post.id);
+      if (!mounted) return;
+      setState(() {
+        _ratingAverage = (rating['averageRating'] as num?)?.toDouble() ?? 0;
+        _ratingCount = (rating['ratingCount'] as num?)?.toInt() ?? 0;
+        _myRating = (rating['myRating'] as num?)?.toInt();
+      });
+    } catch (_) {
+      // The stars remain available; an uninstalled SQL migration is shown on save.
+    }
+  }
+
+  Future<void> _rate(int rating) async {
+    if (_ratingSaving) return;
+    setState(() => _ratingSaving = true);
+    try {
+      final result = await PostService.ratePost(widget.post.id, rating);
+      if (!mounted) return;
+      setState(() {
+        _myRating = (result['myRating'] as num?)?.toInt();
+        _ratingAverage = (result['averageRating'] as num?)?.toDouble() ?? 0;
+        _ratingCount = (result['ratingCount'] as num?)?.toInt() ?? 0;
+        _ratingSaving = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _ratingSaving = false);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(_friendlyError(error))));
+    }
+  }
 
   Future<void> _react(String type) async {
     if (_reacting) return;
@@ -456,6 +501,7 @@ class _PostCardState extends State<_PostCard> {
       backgroundColor: Colors.white,
       builder: (_) => _PostCommentsSheet(
         postId: widget.post.id,
+        postAuthorId: widget.post.authorId,
         initialCount: widget.post.commentCount,
       ),
     );
@@ -532,6 +578,8 @@ class _PostCardState extends State<_PostCard> {
             const SizedBox(height: 12),
             _PostMedia(post: post),
           ],
+          const SizedBox(height: 10),
+          _buildRating(),
           const SizedBox(height: 14),
           const Divider(height: 1),
           const SizedBox(height: 10),
@@ -565,6 +613,63 @@ class _PostCardState extends State<_PostCard> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildRating() {
+    return Row(
+      children: [
+        const Text(
+          'Rate this post',
+          style: TextStyle(fontSize: 12, color: AppColors.muted),
+        ),
+        const SizedBox(width: 6),
+        for (var value = 1; value <= 5; value++)
+          InkWell(
+            onTap: _ratingSaving ? null : () => _rate(value),
+            borderRadius: BorderRadius.circular(18),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                color: value <= (_myRating ?? 0)
+                    ? AppColors.lavender
+                    : Colors.transparent,
+                shape: BoxShape.circle,
+              ),
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 180),
+                transitionBuilder: (child, animation) =>
+                    ScaleTransition(scale: animation, child: child),
+                child: Icon(
+                  value <= (_myRating ?? 0)
+                      ? Icons.star_rounded
+                      : Icons.star_outline_rounded,
+                  key: ValueKey(value <= (_myRating ?? 0)),
+                  size: 19,
+                  color: value <= (_myRating ?? 0)
+                      ? AppColors.purple
+                      : AppColors.muted,
+                ),
+              ),
+            ),
+          ),
+        const SizedBox(width: 5),
+        Text(
+          _ratingCount == 0
+              ? 'No ratings'
+              : '${_ratingAverage.toStringAsFixed(1)} ($_ratingCount)',
+          style: const TextStyle(fontSize: 11, color: AppColors.muted),
+        ),
+        if (_ratingSaving) ...[
+          const SizedBox(width: 8),
+          const SizedBox(
+            width: 13,
+            height: 13,
+            child: CircularProgressIndicator(strokeWidth: 1.7),
+          ),
+        ],
+      ],
     );
   }
 
@@ -755,9 +860,14 @@ class _PostVideoScreenState extends State<_PostVideoScreen> {
 
 class _PostCommentsSheet extends StatefulWidget {
   final int postId;
+  final int postAuthorId;
   final int initialCount;
 
-  const _PostCommentsSheet({required this.postId, required this.initialCount});
+  const _PostCommentsSheet({
+    required this.postId,
+    required this.postAuthorId,
+    required this.initialCount,
+  });
 
   @override
   State<_PostCommentsSheet> createState() => _PostCommentsSheetState();
@@ -766,15 +876,29 @@ class _PostCommentsSheet extends StatefulWidget {
 class _PostCommentsSheetState extends State<_PostCommentsSheet> {
   final _controller = TextEditingController();
   final List<PostComment> _comments = [];
+  final Set<int> _deletingCommentIds = {};
   bool _loading = true;
   bool _posting = false;
   int _newComments = 0;
+  int _deletedComments = 0;
+  int? _currentUserId;
   String? _error;
 
   @override
   void initState() {
     super.initState();
     _loadComments();
+    _loadCurrentUser();
+  }
+
+  Future<void> _loadCurrentUser() async {
+    try {
+      final user = await AuthService.currentUser();
+      if (!mounted) return;
+      setState(() => _currentUserId = (user?['userId'] as num?)?.toInt());
+    } catch (_) {
+      // Comments remain readable if the profile request fails.
+    }
   }
 
   Future<void> _loadComments() async {
@@ -824,8 +948,45 @@ class _PostCommentsSheetState extends State<_PostCommentsSheet> {
     }
   }
 
-  void _close() =>
-      Navigator.of(context).pop(widget.initialCount + _newComments);
+  void _close() => Navigator.of(context).pop(
+    (widget.initialCount + _newComments - _deletedComments).clamp(0, 1 << 30),
+  );
+
+  Future<void> _deleteComment(PostComment comment) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete comment?'),
+        content: const Text('This comment will be removed from the post.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.tonal(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _deletingCommentIds.add(comment.id));
+    try {
+      await PostService.deleteComment(widget.postId, comment.id);
+      if (!mounted) return;
+      setState(() {
+        _comments.removeWhere((item) => item.id == comment.id);
+        _deletedComments++;
+        _deletingCommentIds.remove(comment.id);
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _deletingCommentIds.remove(comment.id));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(_friendlyError(error))));
+    }
+  }
 
   @override
   void dispose() {
@@ -922,6 +1083,10 @@ class _PostCommentsSheetState extends State<_PostCommentsSheet> {
       separatorBuilder: (_, _) => const Divider(height: 18),
       itemBuilder: (context, index) {
         final comment = _comments[index];
+        final canDelete =
+            _currentUserId == comment.authorId ||
+            _currentUserId == widget.postAuthorId;
+        final deleting = _deletingCommentIds.contains(comment.id);
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -940,11 +1105,44 @@ class _PostCommentsSheetState extends State<_PostCommentsSheet> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    comment.authorName,
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          comment.authorName,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      if (canDelete)
+                        IconButton(
+                          tooltip: 'Delete comment',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: deleting
+                              ? null
+                              : () => _deleteComment(comment),
+                          icon: deleting
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.delete_outline_rounded,
+                                  size: 19,
+                                ),
+                        ),
+                    ],
                   ),
-                  const SizedBox(height: 3),
+                  Text(
+                    _commentTime(comment.createdAt),
+                    style: const TextStyle(
+                      color: AppColors.muted,
+                      fontSize: 11,
+                    ),
+                  ),
+                  const SizedBox(height: 5),
                   Text(comment.content),
                 ],
               ),
@@ -953,6 +1151,13 @@ class _PostCommentsSheetState extends State<_PostCommentsSheet> {
         );
       },
     );
+  }
+
+  String _commentTime(DateTime time) {
+    final hour = time.hour % 12 == 0 ? 12 : time.hour % 12;
+    final minute = time.minute.toString().padLeft(2, '0');
+    final period = time.hour >= 12 ? 'PM' : 'AM';
+    return '${time.day}/${time.month}/${time.year} · $hour:$minute $period';
   }
 }
 
