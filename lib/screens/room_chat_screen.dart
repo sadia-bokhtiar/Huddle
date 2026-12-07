@@ -1,11 +1,14 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../models/room.dart';
 import '../services/room_realtime_service.dart';
 import '../services/room_service.dart';
+import '../services/youtube_links.dart';
 import '../theme/room_colors.dart';
+import '../widgets/linkified_text.dart';
 import 'room_call_screen.dart';
 import 'room_call_history_screen.dart';
 import 'room_events_screen.dart';
@@ -279,6 +282,37 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
       if (!mounted) return;
       setState(() => _deletingMessageIds.remove(message.id));
       _showMessage(_friendlyError(error));
+    }
+  }
+
+  Future<void> _openMessageLink(Uri uri) async {
+    final videoId = youtubeVideoIdFromUrl(uri.toString());
+    if (videoId == null) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+      return;
+    }
+    try {
+      final roomMedia = await RoomService.fetchMedia(widget.room.id);
+      RoomMediaItem? media;
+      for (final item in roomMedia) {
+        if (item.sourceType == 'url' &&
+            youtubeVideoIdFromUrl(item.fileUrl) == videoId) {
+          media = item;
+          break;
+        }
+      }
+      media ??= await RoomService.addYouTubeVideo(
+        widget.room.id,
+        youtubeWatchUrl(videoId),
+      );
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => RoomWatchScreen(room: widget.room, media: media!),
+        ),
+      );
+    } catch (error) {
+      if (mounted) _showMessage(_friendlyError(error));
     }
   }
 
@@ -731,12 +765,17 @@ class _RoomChatScreenState extends State<RoomChatScreen> {
                   bottomRight: Radius.circular(mine ? 4 : 16),
                 ),
               ),
-              child: Text(
-                message.text,
+              child: LinkifiedText(
+                text: message.text,
+                onOpenLink: _openMessageLink,
                 style: const TextStyle(
                   color: Colors.white,
                   fontSize: 14,
                   height: 1.4,
+                ),
+                linkStyle: const TextStyle(
+                  color: Color(0xFFBDE0FF),
+                  decoration: TextDecoration.underline,
                 ),
               ),
             ),

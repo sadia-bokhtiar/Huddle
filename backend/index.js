@@ -1690,6 +1690,92 @@ app.post('/rooms/:roomId/media', auth, async (req, res) => {
 });
 
 
+function extractYoutubeVideoId(rawUrl) {
+  let url;
+  try {
+    url = new URL(String(rawUrl || '').trim());
+  } catch {
+    return null;
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) return null;
+
+  const host = url.hostname.toLowerCase();
+  let videoId = null;
+  if (host === 'youtu.be' || host === 'www.youtu.be') {
+    videoId = url.pathname.split('/').filter(Boolean)[0] || null;
+  } else if ([
+    'youtube.com', 'www.youtube.com', 'm.youtube.com',
+    'youtube-nocookie.com', 'www.youtube-nocookie.com',
+  ].includes(host)) {
+    const parts = url.pathname.split('/').filter(Boolean);
+    if (url.pathname === '/watch') videoId = url.searchParams.get('v');
+    else if (parts.length >= 2 && ['embed', 'shorts', 'live', 'v'].includes(parts[0])) {
+      videoId = parts[1];
+    }
+  }
+  return videoId && /^[A-Za-z0-9_-]{11}$/.test(videoId) ? videoId : null;
+}
+
+// Save a YouTube link in the room gallery; no video file is copied to Huddle.
+app.post('/rooms/:roomId/media/youtube', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const videoId = extractYoutubeVideoId(req.body?.url);
+  const title = typeof req.body?.title === 'string'
+    ? req.body.title.trim().slice(0, 255)
+    : '';
+  if (!roomId) return res.status(400).json({ error: 'Invalid room ID' });
+  if (!videoId) return res.status(400).json({ error: 'Enter a valid YouTube video link' });
+
+  try {
+    if (!(await isRoomMember(roomId, req.userId))) {
+      return res.status(403).json({ error: 'You are not a member of this room' });
+    }
+
+    const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const [result] = await pool.query(
+      `INSERT INTO media_uploads
+        (room_id, uploader_id, media_type, source_type, media_url,
+         storage_path, mime_type, original_name, title, file_size, thumbnail_url)
+       VALUES (?, ?, 'video', 'url', ?, NULL, 'video/youtube', ?, ?, 0, ?)`,
+      [
+        roomId,
+        req.userId,
+        canonicalUrl,
+        canonicalUrl,
+        title || `YouTube video ${videoId}`,
+        `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`,
+      ]
+    );
+    const [users] = await pool.query(
+      'SELECT display_name, huddle_id FROM users WHERE user_id = ? LIMIT 1',
+      [req.userId]
+    );
+    const media = {
+      mediaId: result.insertId,
+      roomId,
+      mediaType: 'video',
+      sourceType: 'url',
+      title: title || `YouTube video ${videoId}`,
+      originalName: canonicalUrl,
+      mimeType: 'video/youtube',
+      fileSize: 0,
+      fileUrl: canonicalUrl,
+      thumbnailUrl: `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`,
+      createdAt: new Date().toISOString(),
+      uploader: {
+        userId: req.userId,
+        displayName: users[0]?.display_name || 'Room member',
+        huddleId: users[0]?.huddle_id || '',
+      },
+    };
+    io.to(`room:${roomId}`).emit('media:added', { media });
+    res.status(201).json({ media });
+  } catch (err) {
+    console.error('Add YouTube room media error:', err);
+    res.status(500).json({ error: 'Could not add this YouTube video' });
+  }
+});
+
 // Shared media gallery for room members.
 app.get('/rooms/:roomId/media', auth, async (req, res) => {
   const roomId = parseRoomId(req.params.roomId);
@@ -2284,6 +2370,7 @@ const graphSchema = buildSchema(`
     roomMessages(roomId: Int!, limit: Int = 30, before: Int): [RoomMessage!]!
   }
   type Mutation {
+    addRoomMessage(roomId: Int!, content: String!): RoomMessage!
     addComment(postId: Int!, content: String!): Comment!
     deleteComment(postId: Int!, commentId: Int!): Boolean!
     deleteRoomMessage(roomId: Int!, messageId: Int!): Boolean!
@@ -2341,6 +2428,37 @@ app.post('/graphql', auth, async (req, res) => {
             createdAt: roomDateToIso(row.created_at),
             sender: { userId: row.user_id, displayName: row.display_name, huddleId: row.huddle_id },
           }));
+        },
+        addRoomMessage: async ({ roomId, content }, { userId }) => {
+          const text = typeof content === 'string' ? content.trim() : '';
+          if (!Number.isInteger(roomId) || roomId < 1 || !text || text.length > 5000) {
+            throw new Error('Message requires a valid room and 1–5000 characters');
+          }
+          if (!(await isRoomMember(roomId, userId))) {
+            throw new Error('You are not a member of this room');
+          }
+          const [result] = await pool.query(
+            `INSERT INTO room_messages (room_id, sender_id, message_text)
+             VALUES (?, ?, ?)`, [roomId, userId, text]
+          );
+          const [rows] = await pool.query(
+            `SELECT m.message_id, m.room_id, m.message_text, m.created_at,
+                    u.user_id, u.display_name, u.huddle_id
+               FROM room_messages m JOIN users u ON u.user_id = m.sender_id
+              WHERE m.message_id = ? LIMIT 1`, [result.insertId]
+          );
+          const row = rows[0];
+          return {
+            messageId: row.message_id,
+            roomId: row.room_id,
+            message: row.message_text,
+            createdAt: roomDateToIso(row.created_at),
+            sender: {
+              userId: row.user_id,
+              displayName: row.display_name,
+              huddleId: row.huddle_id,
+            },
+          };
         },
         addComment: async ({ postId, content }, { userId }) => {
           const text = typeof content === 'string' ? content.trim() : '';

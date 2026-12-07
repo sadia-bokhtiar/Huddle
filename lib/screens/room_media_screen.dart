@@ -1,11 +1,15 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
+import 'package:youtube_player_iframe/youtube_player_iframe.dart';
 
 import '../models/room.dart';
 import '../services/auth_service.dart';
 import '../services/room_realtime_service.dart';
 import '../services/room_service.dart';
+import '../services/youtube_links.dart';
 import '../theme/room_colors.dart';
 import 'room_call_screen.dart';
 
@@ -35,11 +39,42 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
   bool _loading = true;
   bool _uploading = false;
   String? _error;
+  RoomRealtimeService? _galleryRealtime;
 
   @override
   void initState() {
     super.initState();
     _loadMedia();
+    _connectGalleryRealtime();
+  }
+
+  Future<void> _connectGalleryRealtime() async {
+    try {
+      final realtime = await RoomRealtimeService.connect(
+        listeners: {'media:added': _receiveAddedMedia},
+      );
+      final result = await realtime.emitWithAck('room:subscribe', {
+        'roomId': widget.room.id,
+      });
+      if (!mounted || result['ok'] != true) {
+        realtime.dispose();
+        return;
+      }
+      _galleryRealtime = realtime;
+    } catch (_) {
+      // The gallery remains usable with pull-to-refresh if live updates fail.
+    }
+  }
+
+  void _receiveAddedMedia(dynamic raw) {
+    if (raw is! Map || raw['media'] is! Map) return;
+    final media = RoomMediaItem.fromJson(
+      Map<String, dynamic>.from(raw['media'] as Map),
+    );
+    if (media.roomId != widget.room.id || !mounted) return;
+    setState(() {
+      if (!_media.any((item) => item.id == media.id)) _media.insert(0, media);
+    });
   }
 
   Future<void> _loadMedia() async {
@@ -111,6 +146,86 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
     }
   }
 
+  Future<void> _addYouTubeLink() async {
+    final urlController = TextEditingController();
+    final titleController = TextEditingController();
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: roomSurface,
+        title: const Text(
+          'Add a YouTube video',
+          style: TextStyle(color: roomText),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: urlController,
+              keyboardType: TextInputType.url,
+              style: const TextStyle(color: roomText),
+              decoration: const InputDecoration(
+                labelText: 'YouTube link',
+                hintText: 'https://youtu.be/...',
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: titleController,
+              maxLength: 255,
+              style: const TextStyle(color: roomText),
+              decoration: const InputDecoration(
+                labelText: 'Room title (optional)',
+              ),
+            ),
+            const Text(
+              'The video stays on YouTube. Room members can open it in the shared player.',
+              style: TextStyle(color: roomMuted, fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Add video'),
+          ),
+        ],
+      ),
+    );
+    final url = urlController.text.trim();
+    final title = titleController.text.trim();
+    urlController.dispose();
+    titleController.dispose();
+    if (accepted != true || !mounted) return;
+    if (youtubeVideoIdFromUrl(url) == null) {
+      _showMessage('Paste a valid YouTube video link.');
+      return;
+    }
+
+    setState(() => _uploading = true);
+    try {
+      final media = await RoomService.addYouTubeVideo(
+        widget.room.id,
+        url,
+        title: title,
+      );
+      if (!mounted) return;
+      setState(() {
+        _media.insert(0, media);
+        _uploading = false;
+      });
+      _showMessage('YouTube video added for the room.');
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _uploading = false);
+      _showMessage(_mediaError(error));
+    }
+  }
+
   void _showUploadOptions() {
     showModalBottomSheet<void>(
       context: context,
@@ -147,6 +262,21 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
               onTap: () {
                 Navigator.pop(sheetContext);
                 _pickAndUpload(FileType.video);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.smart_display_rounded, color: roomRed),
+              title: const Text(
+                'Add YouTube link',
+                style: TextStyle(color: roomText),
+              ),
+              subtitle: const Text(
+                'Watch an embedded video together in this room',
+                style: TextStyle(color: roomMuted),
+              ),
+              onTap: () {
+                Navigator.pop(sheetContext);
+                _addYouTubeLink();
               },
             ),
             ListTile(
@@ -210,6 +340,12 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message), backgroundColor: roomSurface),
     );
+  }
+
+  @override
+  void dispose() {
+    _galleryRealtime?.dispose();
+    super.dispose();
   }
 
   void _openCall() {
@@ -327,7 +463,7 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
               ),
               const SizedBox(height: 8),
               const Text(
-                'Upload a video or photo. Every room member will see it here.',
+                'Upload a video or photo, or add a YouTube link for everyone.',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: roomMuted),
               ),
@@ -558,6 +694,11 @@ class RoomWatchScreen extends StatefulWidget {
 
 class _RoomWatchScreenState extends State<RoomWatchScreen> {
   VideoPlayerController? _player;
+  YoutubePlayerController? _youtubePlayer;
+  StreamSubscription<YoutubePlayerValue>? _youtubeValueSubscription;
+  StreamSubscription<YoutubeVideoState>? _youtubePositionSubscription;
+  Timer? _youtubeSyncTimer;
+  Duration _youtubePosition = Duration.zero;
   WatchSessionData? _session;
   RoomRealtimeService? _realtime;
   bool _loading = true;
@@ -585,23 +726,54 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
       final currentUser = await AuthService.currentUser();
       final userId = int.tryParse(currentUser?['userId']?.toString() ?? '');
       _canControl = widget.room.isHost || session.startedBy == userId;
-      final url = await RoomService.createMediaStreamUrl(
-        widget.room.id,
-        widget.media.id,
-        widget.media.fileUrl,
-      );
-      final player = VideoPlayerController.networkUrl(
-        url,
-        httpHeaders: {'Authorization': 'Bearer $token'},
-      );
-      _player = player;
-      await player.initialize();
-      if (session.currentPositionMs > 0) {
-        final position = Duration(milliseconds: session.currentPositionMs);
-        if (position < player.value.duration) await player.seekTo(position);
+      final youtubeId = widget.media.sourceType == 'url'
+          ? youtubeVideoIdFromUrl(widget.media.fileUrl)
+          : null;
+      if (youtubeId != null) {
+        final youtubePlayer = YoutubePlayerController.fromVideoId(
+          videoId: youtubeId,
+          autoPlay: false,
+          params: const YoutubePlayerParams(
+            showControls: false,
+            showFullscreenButton: false,
+            enableKeyboard: false,
+            videoStateUpdateInterval: 1000,
+          ),
+        );
+        _youtubePlayer = youtubePlayer;
+        _youtubeValueSubscription = youtubePlayer.stream.listen((_) {
+          if (mounted) setState(() {});
+        });
+        _youtubePositionSubscription = youtubePlayer.videoStateStream.listen((
+          state,
+        ) {
+          if (mounted) setState(() => _youtubePosition = state.position);
+        });
+        if (session.currentPositionMs > 0) {
+          await youtubePlayer.seekTo(
+            seconds: session.currentPositionMs / 1000,
+            allowSeekAhead: true,
+          );
+        }
+      } else {
+        final url = await RoomService.createMediaStreamUrl(
+          widget.room.id,
+          widget.media.id,
+          widget.media.fileUrl,
+        );
+        final player = VideoPlayerController.networkUrl(
+          url,
+          httpHeaders: {'Authorization': 'Bearer $token'},
+        );
+        _player = player;
+        await player.initialize();
+        if (session.currentPositionMs > 0) {
+          final position = Duration(milliseconds: session.currentPositionMs);
+          if (position < player.value.duration) await player.seekTo(position);
+        }
+        await player.setLooping(false);
+        player.addListener(_refreshPlayer);
       }
-      await player.setLooping(false);
-      player.addListener(_refreshPlayer);
 
       try {
         final realtime = await RoomRealtimeService.connect();
@@ -613,7 +785,19 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
         // Local playback still works; the saved session can be re-synced later.
       }
 
-      if (session.playbackStatus == 'playing') await player.play();
+      if (session.playbackStatus == 'playing') {
+        if (_youtubePlayer != null) {
+          await _youtubePlayer!.playVideo();
+        } else {
+          await _player?.play();
+        }
+      }
+      _youtubeSyncTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        final youtube = _youtubePlayer;
+        if (_canControl && youtube?.value.playerState == PlayerState.playing) {
+          _publishPlayback();
+        }
+      });
       if (!mounted) return;
       setState(() => _loading = false);
     } catch (error) {
@@ -635,17 +819,35 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
   Future<void> _receivePlaybackState(dynamic raw) async {
     final data = _asMap(raw);
     final session = _session;
-    final player = _player;
-    if (session == null ||
-        player == null ||
-        (data['sessionId'] as num?)?.toInt() != session.id)
+    if (session == null || (data['sessionId'] as num?)?.toInt() != session.id) {
       return;
+    }
 
     _applyingRemote = true;
     try {
       final position = Duration(
         milliseconds: (data['currentPositionMs'] as num).toInt(),
       );
+      final youtube = _youtubePlayer;
+      if (youtube != null) {
+        final currentSeconds = await youtube.currentTime;
+        if ((currentSeconds * 1000 - position.inMilliseconds).abs() > 1200) {
+          await youtube.seekTo(
+            seconds: position.inMilliseconds / 1000,
+            allowSeekAhead: true,
+          );
+        }
+        if (data['playbackStatus'] == 'playing' &&
+            youtube.value.playerState != PlayerState.playing) {
+          await youtube.playVideo();
+        } else if (data['playbackStatus'] == 'paused' &&
+            youtube.value.playerState == PlayerState.playing) {
+          await youtube.pauseVideo();
+        }
+        return;
+      }
+      final player = _player;
+      if (player == null) return;
       if ((player.value.position - position).inMilliseconds.abs() > 1200 &&
           position < player.value.duration) {
         await player.seekTo(position);
@@ -667,12 +869,19 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
   }
 
   Future<void> _publishPlayback() async {
-    if (_applyingRemote || !_canControl || _session == null || _player == null)
-      return;
-    final state = _player!.value;
-    final playbackStatus = state.isPlaying ? 'playing' : 'paused';
-    final positionMs = state.position.inMilliseconds;
+    if (_applyingRemote || !_canControl || _session == null) return;
+    final youtube = _youtubePlayer;
+    final player = _player;
+    if (youtube == null && player == null) return;
     try {
+      final playbackStatus = youtube != null
+          ? (youtube.value.playerState == PlayerState.playing
+                ? 'playing'
+                : 'paused')
+          : (player!.value.isPlaying ? 'playing' : 'paused');
+      final positionMs = youtube != null
+          ? (await youtube.currentTime * 1000).round()
+          : player!.value.position.inMilliseconds;
       await RoomService.savePlaybackState(
         roomId: widget.room.id,
         sessionId: _session!.id,
@@ -691,20 +900,37 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
   }
 
   Future<void> _togglePlayback() async {
+    if (!_canControl) return;
+    final youtube = _youtubePlayer;
     final player = _player;
-    if (player == null || !_canControl) return;
-    if (player.value.isPlaying) {
-      await player.pause();
+    if (youtube != null) {
+      if (youtube.value.playerState == PlayerState.playing) {
+        await youtube.pauseVideo();
+      } else {
+        await youtube.playVideo();
+      }
     } else {
-      await player.play();
+      if (player == null) return;
+      if (player.value.isPlaying) {
+        await player.pause();
+      } else {
+        await player.play();
+      }
     }
     await _publishPlayback();
   }
 
   Future<void> _seek(double value) async {
+    if (!_canControl) return;
+    final youtube = _youtubePlayer;
     final player = _player;
-    if (player == null || !_canControl) return;
-    await player.seekTo(Duration(milliseconds: value.round()));
+    if (youtube != null) {
+      await youtube.seekTo(seconds: value / 1000, allowSeekAhead: true);
+    } else if (player != null) {
+      await player.seekTo(Duration(milliseconds: value.round()));
+    } else {
+      return;
+    }
     await _publishPlayback();
   }
 
@@ -750,6 +976,10 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
 
   @override
   void dispose() {
+    _youtubeSyncTimer?.cancel();
+    _youtubeValueSubscription?.cancel();
+    _youtubePositionSubscription?.cancel();
+    _youtubePlayer?.close();
     _player?.removeListener(_refreshPlayer);
     _player?.dispose();
     _realtime?.dispose();
@@ -759,6 +989,7 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
   @override
   Widget build(BuildContext context) {
     final player = _player;
+    final youtubePlayer = _youtubePlayer;
     return Scaffold(
       backgroundColor: roomBlack,
       appBar: AppBar(
@@ -806,7 +1037,12 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
                         aspectRatio: player?.value.isInitialized == true
                             ? player!.value.aspectRatio
                             : 16 / 9,
-                        child: player?.value.isInitialized == true
+                        child: youtubePlayer != null
+                            ? YoutubePlayer(
+                                controller: youtubePlayer,
+                                aspectRatio: 16 / 9,
+                              )
+                            : player?.value.isInitialized == true
                             ? VideoPlayer(player!)
                             : const Center(
                                 child: CircularProgressIndicator(
@@ -824,7 +1060,9 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
                         style: const TextStyle(fontSize: 40),
                       ),
                     ),
-                  _playerControls(player),
+                  youtubePlayer != null
+                      ? _youtubeControls(youtubePlayer)
+                      : _playerControls(player),
                   const Padding(
                     padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
                     child: Text(
@@ -835,6 +1073,84 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
                   ),
                 ],
               ),
+      ),
+    );
+  }
+
+  Widget _youtubeControls(YoutubePlayerController player) {
+    final duration = player.metadata.duration;
+    final durationMs = duration.inMilliseconds.toDouble();
+    final positionMs = _youtubePosition.inMilliseconds
+        .clamp(0, durationMs.toInt())
+        .toDouble();
+    final isPlaying = player.value.playerState == PlayerState.playing;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Text(
+                _time(_youtubePosition),
+                style: const TextStyle(color: roomMuted, fontSize: 11),
+              ),
+              Expanded(
+                child: Slider(
+                  value: durationMs <= 0
+                      ? 0
+                      : (_sliderPositionMs ?? positionMs).clamp(0, durationMs),
+                  max: durationMs <= 0 ? 1 : durationMs,
+                  activeColor: roomRed,
+                  onChanged: _canControl
+                      ? (value) => setState(() => _sliderPositionMs = value)
+                      : null,
+                  onChangeEnd: _canControl
+                      ? (value) {
+                          setState(() => _sliderPositionMs = null);
+                          _seek(value);
+                        }
+                      : null,
+                ),
+              ),
+              Text(
+                _time(duration),
+                style: const TextStyle(color: roomMuted, fontSize: 11),
+              ),
+            ],
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              IconButton(
+                tooltip: isPlaying ? 'Pause for everyone' : 'Play for everyone',
+                onPressed: _canControl ? _togglePlayback : null,
+                icon: Icon(
+                  isPlaying
+                      ? Icons.pause_circle_filled
+                      : Icons.play_circle_fill,
+                  color: _canControl ? roomRed : roomMuted,
+                  size: 46,
+                ),
+              ),
+              IconButton(
+                tooltip: 'Fullscreen',
+                onPressed: () => player.enterFullScreen(),
+                icon: const Icon(Icons.fullscreen_rounded, color: roomMuted),
+              ),
+              for (final entry in const [
+                ('like', '👍'),
+                ('love', '❤️'),
+                ('laugh', '😂'),
+                ('wow', '😮'),
+              ])
+                IconButton(
+                  tooltip: entry.$1,
+                  onPressed: () => _sendReaction(entry.$1),
+                  icon: Text(entry.$2, style: const TextStyle(fontSize: 22)),
+                ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -864,8 +1180,9 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
   }
 
   Widget _playerControls(VideoPlayerController? player) {
-    if (player == null || !player.value.isInitialized)
+    if (player == null || !player.value.isInitialized) {
       return const SizedBox.shrink();
+    }
     final durationMs = player.value.duration.inMilliseconds.toDouble();
     final positionMs = player.value.position.inMilliseconds
         .clamp(0, durationMs.toInt())

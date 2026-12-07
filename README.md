@@ -67,10 +67,15 @@ update `AuthService.baseUrl` if the laptop's LAN IP changes.
 - Room event date picking uses Flutter's Material date and time pickers.
 - Post ratings use animated 1–5 star controls. Run
   `backend/sql/huddle_post_rating.sql` once in MySQL Workbench.
-- Embedded post and room video playback uses Flutter's `video_player` package.
+- Uploaded post and room clips play with `video_player`; rooms can also save
+  YouTube links and embed them with `youtube_player_iframe`.
+- Shared YouTube playback controls synchronize through the room watch session
+  and Socket.IO. The video remains hosted by YouTube; no YouTube file is copied.
 - Shared room maps use `flutter_map` and persist their selected location.
 - Rating interactions use Flutter's `AnimatedContainer` and `AnimatedSwitcher`.
 - Authenticated GraphQL queries and mutations are available at `POST /graphql`.
+- Room history/send, post comments, and delete actions use authenticated
+  GraphQL operations; incremental room polling remains on the REST endpoint.
 - Tailwind and Sass style HTML/CSS web apps; this project UI is Flutter, so its
   actual styling is implemented with Flutter widgets and themes.
 

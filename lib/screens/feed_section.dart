@@ -1,13 +1,19 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 
 import '../models/post.dart';
 import '../services/auth_service.dart';
 import '../services/post_service.dart';
 import '../theme/app_colors.dart';
+import '../widgets/linkified_text.dart';
 
 const Color _cardBorder = Color(0xFFEDE7F1);
+
+Future<void> _openExternalLink(Uri uri) async {
+  await launchUrl(uri, mode: LaunchMode.externalApplication);
+}
 
 String _friendlyError(Object error) {
   final text = error.toString();
@@ -566,12 +572,17 @@ class _PostCardState extends State<_PostCard> {
             ],
           ),
           const SizedBox(height: 14),
-          Text(
-            post.content,
+          LinkifiedText(
+            text: post.content,
+            onOpenLink: _openExternalLink,
             style: const TextStyle(
               fontSize: 15,
               height: 1.45,
               color: AppColors.ink,
+            ),
+            linkStyle: const TextStyle(
+              color: AppColors.purple,
+              decoration: TextDecoration.underline,
             ),
           ),
           if (post.mediaType != null && post.mediaUrl != null) ...[
@@ -1143,7 +1154,15 @@ class _PostCommentsSheetState extends State<_PostCommentsSheet> {
                     ),
                   ),
                   const SizedBox(height: 5),
-                  Text(comment.content),
+                  LinkifiedText(
+                    text: comment.content,
+                    onOpenLink: _openExternalLink,
+                    style: DefaultTextStyle.of(context).style,
+                    linkStyle: const TextStyle(
+                      color: AppColors.purple,
+                      decoration: TextDecoration.underline,
+                    ),
+                  ),
                 ],
               ),
             ),

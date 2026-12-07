@@ -103,6 +103,7 @@ class RoomMember {
 
 class RoomMediaItem {
   final int id;
+  final int roomId;
   final String title;
   final String mediaType;
   final String sourceType;
@@ -115,6 +116,7 @@ class RoomMediaItem {
 
   const RoomMediaItem({
     required this.id,
+    required this.roomId,
     required this.title,
     required this.mediaType,
     required this.sourceType,
@@ -134,6 +136,7 @@ class RoomMediaItem {
     final uploader = json['uploader'] as Map<String, dynamic>? ?? const {};
     return RoomMediaItem(
       id: (json['mediaId'] as num).toInt(),
+      roomId: (json['roomId'] as num?)?.toInt() ?? 0,
       title: json['title'] as String? ?? 'Room media',
       mediaType: json['mediaType'] as String? ?? 'video',
       sourceType: json['sourceType'] as String? ?? 'upload',

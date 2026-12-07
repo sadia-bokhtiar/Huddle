@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import '../models/room.dart';
 import 'auth_service.dart';
 import 'graphql_service.dart';
+import 'youtube_links.dart';
 
 class RoomService {
   static Future<Map<String, String>> _headers() async {
@@ -201,9 +202,35 @@ class RoomService {
     int? after,
     int limit = 30,
   }) async {
+    if (after == null) {
+      final data = await GraphQlService.execute(
+        r'''
+        query RoomMessages($roomId: Int!, $limit: Int!, $before: Int) {
+          roomMessages(roomId: $roomId, limit: $limit, before: $before) {
+            messageId roomId message createdAt
+            sender { userId displayName huddleId }
+          }
+        }
+        ''',
+        variables: {'roomId': roomId, 'limit': limit, 'before': before},
+      );
+      final messages = (data['roomMessages'] as List)
+          .map(
+            (item) =>
+                RoomMessage.fromJson(Map<String, dynamic>.from(item as Map)),
+          )
+          .toList();
+      final hasMore = messages.length == limit;
+      return MessagePage(
+        messages: messages,
+        hasMore: hasMore,
+        nextCursor: hasMore && messages.isNotEmpty ? messages.first.id : null,
+      );
+    }
+
     final query = <String, String>{'limit': '$limit'};
     if (before != null) query['before'] = '$before';
-    if (after != null) query['after'] = '$after';
+    query['after'] = '$after';
 
     final response = await http.get(
       _uri('/rooms/$roomId/messages', query),
@@ -227,18 +254,20 @@ class RoomService {
   }
 
   static Future<RoomMessage> sendMessage(int roomId, String text) async {
-    final response = await http.post(
-      _uri('/rooms/$roomId/messages'),
-      headers: await _headers(),
-      body: jsonEncode({'message': text}),
+    final data = await GraphQlService.execute(
+      r'''
+      mutation AddRoomMessage($roomId: Int!, $content: String!) {
+        addRoomMessage(roomId: $roomId, content: $content) {
+          messageId roomId message createdAt
+          sender { userId displayName huddleId }
+        }
+      }
+      ''',
+      variables: {'roomId': roomId, 'content': text},
     );
-
-    if (response.statusCode == 201) {
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      return RoomMessage.fromJson(data['message'] as Map<String, dynamic>);
-    }
-
-    throw _errorFrom(response, 'Could not send the message');
+    return RoomMessage.fromJson(
+      Map<String, dynamic>.from(data['addRoomMessage'] as Map),
+    );
   }
 
   static Future<void> deleteMessage(int roomId, int messageId) async {
@@ -334,6 +363,30 @@ class RoomService {
       return RoomMediaItem.fromJson(data['media'] as Map<String, dynamic>);
     }
     throw _errorFrom(response, 'Could not upload the media');
+  }
+
+  static Future<RoomMediaItem> addYouTubeVideo(
+    int roomId,
+    String url, {
+    String? title,
+  }) async {
+    final videoId = youtubeVideoIdFromUrl(url);
+    if (videoId == null) {
+      throw Exception('Paste a valid YouTube video link');
+    }
+    final response = await http.post(
+      _uri('/rooms/$roomId/media/youtube'),
+      headers: await _headers(),
+      body: jsonEncode({
+        'url': youtubeWatchUrl(videoId),
+        'title': title?.trim() ?? '',
+      }),
+    );
+    if (response.statusCode == 201) {
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      return RoomMediaItem.fromJson(data['media'] as Map<String, dynamic>);
+    }
+    throw _errorFrom(response, 'Could not add this YouTube video');
   }
 
   static Future<Uint8List> downloadMediaFile(int roomId, String fileUrl) async {
