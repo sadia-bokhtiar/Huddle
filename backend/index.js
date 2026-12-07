@@ -29,7 +29,7 @@ const corsOptions = allowedOrigins.length
   : {};
 app.use(cors(corsOptions));
 app.use(express.json());
-const backendBuild = 'huddle-room-graphql-2026-11';
+const backendBuild = 'huddle-youtube-graphql-2026-12';
 app.use((_req, res, next) => {
   res.setHeader('X-Huddle-Backend', backendBuild);
   next();

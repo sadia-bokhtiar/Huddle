@@ -57,7 +57,7 @@ node C:\dev\huddle\backend\index.js
 
 The server now loads `.env` from its own folder when present, otherwise from the
 current PowerShell folder. Open `http://localhost:3000/health`; a working
-workspace server reports build `huddle-room-graphql-2026-11` and
+workspace server reports build `huddle-youtube-graphql-2026-12` and
 `"database":"connected"`. The app's current phone API address is
 `http://192.168.0.106:3000`; keep the laptop and phone on the same Wi-Fi and
 update `AuthService.baseUrl` if the laptop's LAN IP changes.
