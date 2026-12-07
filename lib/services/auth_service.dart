@@ -1,6 +1,5 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
@@ -22,24 +21,16 @@ class VerificationRequiredException implements Exception {
 class AuthService {
   static const _configuredBaseUrl = String.fromEnvironment(
     'HUDDLE_API_BASE_URL',
-    defaultValue: '',
+    defaultValue: 'https://huddle-backend-5w10.onrender.com',
   );
 
-  // Chrome and desktop use the backend on this computer. A physical Android
-  // phone reaches the same backend over Wi-Fi using the computer's LAN IP.
+  // The hosted API is the default so installed builds work without the laptop
+  // backend. Override HUDDLE_API_BASE_URL for local development when needed.
   static String get baseUrl {
     if (_configuredBaseUrl.trim().isNotEmpty) {
       return _configuredBaseUrl.trim().replaceFirst(RegExp(r'/$'), '');
     }
-    if (kIsWeb ||
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.macOS ||
-        defaultTargetPlatform == TargetPlatform.linux) {
-      return 'http://localhost:3000';
-    }
-
-    // Update this if the computer receives a different Wi-Fi IP address.
-    return 'http://192.168.0.106:3000';
+    return 'https://huddle-backend-5w10.onrender.com';
   }
 
   static const storage = FlutterSecureStorage();
