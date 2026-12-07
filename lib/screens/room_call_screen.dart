@@ -34,9 +34,14 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
   Map<String, dynamic> _rtcConfig = _fallbackRtcConfig;
 
   final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
+  final RTCVideoRenderer _localShareRenderer = RTCVideoRenderer();
   final Map<String, RTCVideoRenderer> _remoteRenderers = {};
+  final Map<String, RTCVideoRenderer> _remoteShareRenderers = {};
+  final Map<String, Map<String, MediaStream>> _remoteStreams = {};
+  final Map<String, String> _remoteShareStreamIds = {};
   final Map<String, String> _remoteNames = {};
   final Map<String, RTCPeerConnection> _connections = {};
+  final Map<String, RTCRtpSender> _screenSenders = {};
   final Map<String, List<RTCIceCandidate>> _pendingCandidates = {};
   RoomRealtimeService? _realtime;
   MediaStream? _localStream;
@@ -44,15 +49,27 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
   bool _loading = true;
   bool _muted = false;
   bool _cameraOff = false;
+  bool _cameraSwitching = false;
+  int _webCameraIndex = 0;
   bool _sharingScreen = false;
   bool _endingScreenShare = false;
   int? _callId;
   String _callStatus = 'Connecting to the room…';
   String? _error;
+  final TextEditingController _commentController = TextEditingController();
+  final List<RoomMessage> _comments = [];
+  Timer? _commentTimer;
+  bool _sendingComment = false;
+  String? _liveReaction;
+  Timer? _reactionTimer;
 
   @override
   void initState() {
     super.initState();
+    _commentTimer = Timer.periodic(
+      const Duration(seconds: 4),
+      (_) => _loadComments(),
+    );
     _joinCall();
   }
 
@@ -65,6 +82,7 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
         // The public STUN fallback is enough for devices on the same LAN.
       }
       await _localRenderer.initialize();
+      await _localShareRenderer.initialize();
 
       final realtime = await RoomRealtimeService.connect();
       _realtime = realtime;
@@ -73,6 +91,9 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
       realtime.on('call:peer-left', _onPeerLeft);
       realtime.on('call:signal', _onSignal);
       realtime.on('call:error', _onCallError);
+      realtime.on('call:screen-state', _onRemoteScreenState);
+      realtime.on('call:reaction', _onRemoteReaction);
+      realtime.on('watch:open', _onSharedWatchOpen);
 
       if (widget.callId == null) {
         final invitation = await realtime.emitWithAck('call:invite', {
@@ -175,6 +196,9 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
         _remoteNames[peerId] = user['displayName']?.toString() ?? 'Room member';
       }
       await _ensurePeer(peerId);
+      if (_screenStream != null) {
+        _realtime?.emit('call:screen-state', {'streamId': _screenStream!.id});
+      }
       if (mounted) {
         setState(() => _callStatus = 'A room member joined the call');
       }
@@ -207,9 +231,14 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
     final connection = await createPeerConnection(_rtcConfig);
     _connections[peerId] = connection;
 
-    final sendingStream = _sharingScreen ? _screenStream : _localStream;
-    for (final track in sendingStream?.getTracks() ?? <MediaStreamTrack>[]) {
-      await connection.addTrack(track, sendingStream!);
+    for (final track in _localStream?.getTracks() ?? <MediaStreamTrack>[]) {
+      await connection.addTrack(track, _localStream!);
+    }
+    final screen = _screenStream;
+    if (screen != null) {
+      for (final track in screen.getVideoTracks()) {
+        _screenSenders[peerId] = await connection.addTrack(track, screen);
+      }
     }
 
     connection.onIceCandidate = (candidate) {
@@ -220,11 +249,117 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
       });
     };
     connection.onTrack = (event) {
-      if (event.streams.isNotEmpty) renderer.srcObject = event.streams.first;
+      if (event.streams.isNotEmpty) {
+        final stream = event.streams.first;
+        _remoteStreams.putIfAbsent(peerId, () => {})[stream.id] = stream;
+        _refreshRemoteStreams(peerId);
+      }
       if (mounted) setState(() {});
     };
     if (mounted) setState(() {});
     return connection;
+  }
+
+  Future<void> _renegotiate(String peerId, RTCPeerConnection connection) async {
+    final offer = await connection.createOffer();
+    await connection.setLocalDescription(offer);
+    _realtime?.emit('call:signal', {
+      'targetId': peerId,
+      'signal': {'type': 'offer', ...offer.toMap()},
+    });
+  }
+
+  void _refreshRemoteStreams(String peerId) {
+    final streams = _remoteStreams[peerId] ?? const <String, MediaStream>{};
+    final shareId = _remoteShareStreamIds[peerId];
+    final share = shareId == null ? null : streams[shareId];
+    if (share != null) {
+      final renderer = _remoteShareRenderers[peerId];
+      if (renderer != null) renderer.srcObject = share;
+    }
+    final cameras = streams.entries
+        .where((entry) => entry.key != shareId)
+        .map((entry) => entry.value)
+        .toList();
+    final camera = cameras.isEmpty ? null : cameras.first;
+    final renderer = _remoteRenderers[peerId];
+    if (renderer != null && camera != null) renderer.srcObject = camera;
+  }
+
+  void _onRemoteScreenState(dynamic raw) {
+    if (raw is! Map) return;
+    final peerId = raw['peerId']?.toString();
+    if (peerId == null) return;
+    final streamId = raw['streamId']?.toString();
+    if (streamId == null) {
+      _remoteShareStreamIds.remove(peerId);
+      final renderer = _remoteShareRenderers.remove(peerId);
+      if (renderer != null) unawaited(renderer.dispose());
+    } else {
+      _remoteShareStreamIds[peerId] = streamId;
+      final renderer = _remoteShareRenderers.putIfAbsent(
+        peerId,
+        () => RTCVideoRenderer(),
+      );
+      unawaited(
+        renderer.initialize().then((_) => _refreshRemoteStreams(peerId)),
+      );
+    }
+    _refreshRemoteStreams(peerId);
+    if (mounted) setState(() {});
+  }
+
+  void _onRemoteReaction(dynamic raw) {
+    if (raw is! Map || raw['reaction'] is! String) return;
+    _reactionTimer?.cancel();
+    if (mounted) setState(() => _liveReaction = raw['reaction'] as String);
+    _reactionTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _liveReaction = null);
+    });
+  }
+
+  Future<void> _loadComments() async {
+    try {
+      final page = await RoomService.fetchMessages(widget.room.id, limit: 20);
+      if (!mounted) return;
+      setState(
+        () => _comments
+          ..clear()
+          ..addAll(page.messages),
+      );
+    } catch (_) {
+      // The call stays usable while comments are temporarily offline.
+    }
+  }
+
+  Future<void> _sendComment() async {
+    final text = _commentController.text.trim();
+    if (text.isEmpty || _sendingComment) return;
+    setState(() => _sendingComment = true);
+    try {
+      final message = await RoomService.sendMessage(widget.room.id, text);
+      if (!mounted) return;
+      setState(() {
+        _comments.add(message);
+        if (_comments.length > 20) _comments.removeAt(0);
+        _commentController.clear();
+      });
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error.toString().replaceFirst('Exception: ', '')),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sendingComment = false);
+    }
+  }
+
+  void _sendReaction(String reaction) {
+    _realtime?.emit('call:reaction', {'reaction': reaction});
+    _onRemoteReaction({'reaction': reaction});
   }
 
   Future<void> _createOffer(String peerId) async {
@@ -299,8 +434,13 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
     final connection = _connections.remove(peerId);
     await connection?.close();
     final renderer = _remoteRenderers.remove(peerId);
+    final shareRenderer = _remoteShareRenderers.remove(peerId);
     _remoteNames.remove(peerId);
     await renderer?.dispose();
+    await shareRenderer?.dispose();
+    _remoteStreams.remove(peerId);
+    _remoteShareStreamIds.remove(peerId);
+    _screenSenders.remove(peerId);
     _pendingCandidates.remove(peerId);
     if (mounted) setState(() {});
   }
@@ -321,6 +461,48 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
       track.enabled = !_cameraOff;
     }
     setState(() {});
+  }
+
+  Future<void> _switchCamera() async {
+    final tracks = _localStream?.getVideoTracks() ?? <MediaStreamTrack>[];
+    if (tracks.isEmpty || _cameraSwitching) return;
+    setState(() => _cameraSwitching = true);
+    try {
+      final currentTrack = tracks.first;
+      if (kIsWeb) {
+        final cameras = await Helper.cameras;
+        if (cameras.length < 2) {
+          throw Exception('Only one camera is available on this device');
+        }
+        final nextIndex = (_webCameraIndex + 1) % cameras.length;
+        await Helper.switchCamera(
+          currentTrack,
+          cameras[nextIndex].deviceId,
+          _localStream,
+        );
+        _webCameraIndex = nextIndex;
+        final newTrack = _localStream!.getVideoTracks().first;
+        newTrack.enabled = !_cameraOff;
+        for (final connection in _connections.values) {
+          final videoSenders = (await connection.getSenders())
+              .where((item) => item.track?.kind == 'video')
+              .toList();
+          final sender = videoSenders.isEmpty ? null : videoSenders.first;
+          if (sender != null) await sender.replaceTrack(newTrack);
+        }
+        _localRenderer.srcObject = _localStream;
+      } else {
+        await Helper.switchCamera(currentTrack);
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not switch camera: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _cameraSwitching = false);
+    }
   }
 
   Future<void> _toggleScreenShare() async {
@@ -347,16 +529,14 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
           throw Exception('No shareable screen or tab was selected');
         }
         final screenTrack = screen.getVideoTracks().first;
-        for (final connection in _connections.values) {
-          final senders = await connection.getSenders();
-          for (final sender in senders.where(
-            (item) => item.track?.kind == 'video',
-          )) {
-            await sender.replaceTrack(screenTrack);
-          }
+        _localShareRenderer.srcObject = screen;
+        _realtime?.emit('call:screen-state', {'streamId': screen.id});
+        for (final entry in _connections.entries) {
+          final sender = await entry.value.addTrack(screenTrack, screen);
+          _screenSenders[entry.key] = sender;
+          await _renegotiate(entry.key, entry.value);
         }
         _screenStream = screen;
-        _localRenderer.srcObject = screen;
         _sharingScreen = true;
         screenTrack.onEnded = () => unawaited(_stopScreenShare());
       } else {
@@ -383,19 +563,14 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
     if (_endingScreenShare || !_sharingScreen) return;
     _endingScreenShare = true;
     try {
-      final cameraTracks =
-          _localStream?.getVideoTracks() ?? <MediaStreamTrack>[];
-      final cameraTrack = cameraTracks.isEmpty ? null : cameraTracks.first;
-      if (cameraTrack != null) {
-        for (final connection in _connections.values) {
-          final senders = await connection.getSenders();
-          for (final sender in senders.where(
-            (item) => item.track?.kind == 'video',
-          )) {
-            await sender.replaceTrack(cameraTrack);
-          }
+      for (final entry in _connections.entries) {
+        final sender = _screenSenders.remove(entry.key);
+        if (sender != null) {
+          await entry.value.removeTrack(sender);
+          await _renegotiate(entry.key, entry.value);
         }
       }
+      _realtime?.emit('call:screen-state', {});
       final screen = _screenStream;
       _screenStream = null;
       for (final track in screen?.getTracks() ?? <MediaStreamTrack>[]) {
@@ -403,7 +578,7 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
         track.stop();
       }
       await screen?.dispose();
-      _localRenderer.srcObject = _localStream;
+      _localShareRenderer.srcObject = null;
       _sharingScreen = false;
       if (mounted) setState(() {});
     } finally {
@@ -420,10 +595,62 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
     Navigator.of(context).push(
       MaterialPageRoute(
         settings: const RouteSettings(name: '/room-media'),
-        builder: (_) =>
-            RoomMediaScreen(room: widget.room, callInBackground: true),
+        builder: (_) => RoomMediaScreen(
+          room: widget.room,
+          callInBackground: true,
+          onWatchOpen: _broadcastWatchOpen,
+        ),
       ),
     );
+  }
+
+  Future<void> _broadcastWatchOpen(RoomMediaItem media) async {
+    final realtime = _realtime;
+    if (realtime == null) return;
+    try {
+      final result = await realtime.emitWithAck('watch:open', {
+        'roomId': widget.room.id,
+        'mediaId': media.id,
+      });
+      if (result['ok'] != true && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result['error']?.toString() ?? 'Could not open shared video',
+            ),
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _onSharedWatchOpen(dynamic raw) async {
+    if (raw is! Map || (raw['roomId'] as num?)?.toInt() != widget.room.id) {
+      return;
+    }
+    final mediaId = (raw['mediaId'] as num?)?.toInt();
+    if (mediaId == null || !mounted) return;
+    try {
+      final media = await RoomService.fetchMedia(widget.room.id);
+      RoomMediaItem? selected;
+      for (final item in media) {
+        if (item.id == mediaId) {
+          selected = item;
+          break;
+        }
+      }
+      final selectedMedia = selected;
+      if (!mounted || selectedMedia == null) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => RoomWatchScreen(
+            room: widget.room,
+            media: selectedMedia,
+            callInBackground: true,
+          ),
+        ),
+      );
+    } catch (_) {}
   }
 
   void _openRoomMap() {
@@ -434,6 +661,9 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
 
   @override
   void dispose() {
+    _commentTimer?.cancel();
+    _reactionTimer?.cancel();
+    _commentController.dispose();
     _realtime?.emit('call:leave', {});
     _realtime?.dispose();
     for (final connection in _connections.values) {
@@ -442,8 +672,13 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
     for (final renderer in _remoteRenderers.values) {
       unawaited(renderer.dispose());
     }
+    for (final renderer in _remoteShareRenderers.values) {
+      unawaited(renderer.dispose());
+    }
     _localRenderer.srcObject = null;
+    _localShareRenderer.srcObject = null;
     unawaited(_localRenderer.dispose());
+    unawaited(_localShareRenderer.dispose());
     for (final track in _localStream?.getTracks() ?? <MediaStreamTrack>[]) {
       track.stop();
     }
@@ -511,6 +746,51 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
             : Column(
                 children: [
                   Expanded(child: _buildVideoGrid()),
+                  if (_liveReaction != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: Text(
+                        _liveReaction!,
+                        style: const TextStyle(fontSize: 24),
+                      ),
+                    ),
+                  if (_comments.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 4,
+                      ),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '${_comments.last.senderName}: ${_comments.last.text}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: roomText, fontSize: 12),
+                        ),
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _commentController,
+                            style: const TextStyle(color: roomText),
+                            decoration: const InputDecoration(
+                              hintText: 'Write a live comment…',
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: _sendingComment ? null : _sendComment,
+                          icon: const Icon(Icons.send_rounded, color: roomRed),
+                        ),
+                      ],
+                    ),
+                  ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
                     child: Wrap(
@@ -518,6 +798,14 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
                       spacing: 10,
                       runSpacing: 8,
                       children: [
+                        for (final emoji in ['❤️', '😂', '👏', '😮'])
+                          IconButton(
+                            onPressed: () => _sendReaction(emoji),
+                            icon: Text(
+                              emoji,
+                              style: const TextStyle(fontSize: 21),
+                            ),
+                          ),
                         _callButton(
                           icon: _muted
                               ? Icons.mic_off_rounded
@@ -533,6 +821,12 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
                           label: _cameraOff ? 'Camera on' : 'Camera off',
                           onPressed: _toggleCamera,
                           active: _cameraOff,
+                        ),
+                        _callButton(
+                          icon: Icons.cameraswitch_rounded,
+                          label: 'Switch camera',
+                          onPressed: _switchCamera,
+                          active: _cameraSwitching,
                         ),
                         _callButton(
                           icon: _sharingScreen
@@ -576,6 +870,21 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
             _videoTile(peer.value, _remoteNames[peer.key] ?? 'Room member'),
       ),
     ];
+    if (_sharingScreen && _localShareRenderer.srcObject != null) {
+      tiles.insert(0, _videoTile(_localShareRenderer, 'Your shared screen'));
+    }
+    for (final peer in peers) {
+      final shared = _remoteShareRenderers[peer.key];
+      if (shared?.srcObject != null) {
+        tiles.insert(
+          0,
+          _videoTile(
+            shared!,
+            '${_remoteNames[peer.key] ?? 'Room member'} · sharing',
+          ),
+        );
+      }
+    }
     return Column(
       children: [
         Padding(

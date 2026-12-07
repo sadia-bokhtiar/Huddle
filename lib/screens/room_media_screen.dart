@@ -23,11 +23,13 @@ String _mediaError(Object error) {
 class RoomMediaScreen extends StatefulWidget {
   final RoomData room;
   final bool callInBackground;
+  final ValueChanged<RoomMediaItem>? onWatchOpen;
 
   const RoomMediaScreen({
     super.key,
     required this.room,
     this.callInBackground = false,
+    this.onWatchOpen,
   });
 
   @override
@@ -40,18 +42,34 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
   bool _uploading = false;
   String? _error;
   RoomRealtimeService? _galleryRealtime;
+  int? _myUserId;
 
   @override
   void initState() {
     super.initState();
     _loadMedia();
+    _loadCurrentUser();
     _connectGalleryRealtime();
+  }
+
+  Future<void> _loadCurrentUser() async {
+    try {
+      final user = await AuthService.currentUser();
+      if (mounted) {
+        setState(
+          () => _myUserId = int.tryParse(user?['userId']?.toString() ?? ''),
+        );
+      }
+    } catch (_) {}
   }
 
   Future<void> _connectGalleryRealtime() async {
     try {
       final realtime = await RoomRealtimeService.connect(
-        listeners: {'media:added': _receiveAddedMedia},
+        listeners: {
+          'media:added': _receiveAddedMedia,
+          'media:deleted': _receiveDeletedMedia,
+        },
       );
       final result = await realtime.emitWithAck('room:subscribe', {
         'roomId': widget.room.id,
@@ -64,6 +82,15 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
     } catch (_) {
       // The gallery remains usable with pull-to-refresh if live updates fail.
     }
+  }
+
+  void _receiveDeletedMedia(dynamic raw) {
+    if (raw is! Map || (raw['roomId'] as num?)?.toInt() != widget.room.id) {
+      return;
+    }
+    final mediaId = (raw['mediaId'] as num?)?.toInt();
+    if (mediaId == null || !mounted) return;
+    setState(() => _media.removeWhere((item) => item.id == mediaId));
   }
 
   void _receiveAddedMedia(dynamic raw) {
@@ -248,6 +275,21 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
                   ),
                 ),
               ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_open_rounded, color: roomRed),
+              title: const Text(
+                'Upload from files',
+                style: TextStyle(color: roomText),
+              ),
+              subtitle: const Text(
+                'Choose a movie or photo from your device',
+                style: TextStyle(color: roomMuted),
+              ),
+              onTap: () {
+                Navigator.pop(sheetContext);
+                _pickAndUpload(FileType.media);
+              },
             ),
             ListTile(
               leading: const Icon(Icons.video_library_rounded, color: roomRed),
@@ -554,11 +596,28 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
               : 'FILE'} · ${item.uploaderName.isEmpty ? 'Room member' : item.uploaderName}',
           style: const TextStyle(color: roomMuted, fontSize: 11),
         ),
-        trailing: Icon(
-          item.isVideo || item.isFile
-              ? Icons.open_in_full_rounded
-              : Icons.chevron_right_rounded,
-          color: roomRed,
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              item.isVideo || item.isFile
+                  ? Icons.open_in_full_rounded
+                  : Icons.chevron_right_rounded,
+              color: roomRed,
+            ),
+            if (_myUserId == item.uploaderId || widget.room.isHost)
+              PopupMenuButton<String>(
+                onSelected: (action) {
+                  if (action == 'delete') _deleteMedia(item);
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(
+                    value: 'delete',
+                    child: Text('Remove from room'),
+                  ),
+                ],
+              ),
+          ],
         ),
         onTap: () => _openMedia(item),
       ),
@@ -567,6 +626,7 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
 
   void _openMedia(RoomMediaItem item) {
     if (item.isVideo) {
+      widget.onWatchOpen?.call(item);
       Navigator.of(context).push(
         MaterialPageRoute(
           builder: (_) => RoomWatchScreen(
@@ -587,6 +647,35 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
         builder: (_) => _RoomPhotoScreen(room: widget.room, media: item),
       ),
     );
+  }
+
+  Future<void> _deleteMedia(RoomMediaItem item) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Remove this room media?'),
+        content: const Text('It will disappear for every room member.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.tonal(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await RoomService.deleteMedia(widget.room.id, item.id);
+      if (mounted) {
+        setState(() => _media.removeWhere((media) => media.id == item.id));
+      }
+    } catch (error) {
+      _showMessage(_mediaError(error));
+    }
   }
 
   Future<void> _downloadFile(RoomMediaItem item) async {
@@ -663,7 +752,7 @@ class _RoomPhotoScreenState extends State<_RoomPhotoScreen> {
               child: InteractiveViewer(
                 child: Image.network(
                   _streamUrl.toString(),
-                  errorBuilder: (_, __, ___) => const Text(
+                  errorBuilder: (_, _, _) => const Text(
                     'Could not load this room photo',
                     style: TextStyle(color: roomMuted),
                   ),
@@ -703,7 +792,7 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
   RoomRealtimeService? _realtime;
   bool _loading = true;
   bool _applyingRemote = false;
-  bool _canControl = false;
+  final bool _canControl = true;
   double? _sliderPositionMs;
   String? _error;
   String? _reaction;
@@ -723,9 +812,6 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
         widget.media.id,
       );
       _session = session;
-      final currentUser = await AuthService.currentUser();
-      final userId = int.tryParse(currentUser?['userId']?.toString() ?? '');
-      _canControl = widget.room.isHost || session.startedBy == userId;
       final youtubeId = widget.media.sourceType == 'url'
           ? youtubeVideoIdFromUrl(widget.media.fileUrl)
           : null;
@@ -749,12 +835,6 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
         ) {
           if (mounted) setState(() => _youtubePosition = state.position);
         });
-        if (session.currentPositionMs > 0) {
-          await youtubePlayer.seekTo(
-            seconds: session.currentPositionMs / 1000,
-            allowSeekAhead: true,
-          );
-        }
       } else {
         final url = await RoomService.createMediaStreamUrl(
           widget.room.id,
@@ -767,10 +847,6 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
         );
         _player = player;
         await player.initialize();
-        if (session.currentPositionMs > 0) {
-          final position = Duration(milliseconds: session.currentPositionMs);
-          if (position < player.value.duration) await player.seekTo(position);
-        }
         await player.setLooping(false);
         player.addListener(_refreshPlayer);
       }
@@ -780,18 +856,25 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
         _realtime = realtime;
         realtime.on('watch:state', _receivePlaybackState);
         realtime.on('watch:reaction', _receiveReaction);
-        realtime.emit('watch:join', {'roomId': widget.room.id});
+        final joined = await realtime.emitWithAck('watch:join', {
+          'roomId': widget.room.id,
+        });
+        if (joined['ok'] != true) {
+          throw Exception(joined['error'] ?? 'Could not join shared playback');
+        }
+        final initialState = joined['state'] is Map
+            ? Map<String, dynamic>.from(joined['state'] as Map)
+            : <String, dynamic>{
+                'sessionId': session.id,
+                'currentPositionMs': session.currentPositionMs,
+                'playbackStatus': session.playbackStatus,
+              };
+        initialState['sessionId'] ??= session.id;
+        _pendingInitialWatchState = initialState;
       } catch (_) {
         // Local playback still works; the saved session can be re-synced later.
       }
 
-      if (session.playbackStatus == 'playing') {
-        if (_youtubePlayer != null) {
-          await _youtubePlayer!.playVideo();
-        } else {
-          await _player?.play();
-        }
-      }
       _youtubeSyncTimer = Timer.periodic(const Duration(seconds: 3), (_) {
         final youtube = _youtubePlayer;
         if (_canControl && youtube?.value.playerState == PlayerState.playing) {
@@ -800,6 +883,11 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
       });
       if (!mounted) return;
       setState(() => _loading = false);
+      final initialState = _pendingInitialWatchState;
+      if (initialState != null) {
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+        if (mounted) await _receivePlaybackState(initialState);
+      }
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -808,6 +896,8 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
       });
     }
   }
+
+  Map<String, dynamic>? _pendingInitialWatchState;
 
   void _refreshPlayer() {
     if (mounted) setState(() {});
@@ -868,20 +958,27 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
     if (mounted) setState(() => _reaction = emoji);
   }
 
-  Future<void> _publishPlayback() async {
+  Future<void> _publishPlayback({
+    String? statusOverride,
+    int? positionOverrideMs,
+  }) async {
     if (_applyingRemote || !_canControl || _session == null) return;
     final youtube = _youtubePlayer;
     final player = _player;
     if (youtube == null && player == null) return;
     try {
-      final playbackStatus = youtube != null
-          ? (youtube.value.playerState == PlayerState.playing
-                ? 'playing'
-                : 'paused')
-          : (player!.value.isPlaying ? 'playing' : 'paused');
-      final positionMs = youtube != null
-          ? (await youtube.currentTime * 1000).round()
-          : player!.value.position.inMilliseconds;
+      final playbackStatus =
+          statusOverride ??
+          (youtube != null
+              ? (youtube.value.playerState == PlayerState.playing
+                    ? 'playing'
+                    : 'paused')
+              : (player!.value.isPlaying ? 'playing' : 'paused'));
+      final positionMs =
+          positionOverrideMs ??
+          (youtube != null
+              ? (await youtube.currentTime * 1000).round()
+              : player!.value.position.inMilliseconds);
       await RoomService.savePlaybackState(
         roomId: widget.room.id,
         sessionId: _session!.id,
@@ -904,11 +1001,14 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
     final youtube = _youtubePlayer;
     final player = _player;
     if (youtube != null) {
-      if (youtube.value.playerState == PlayerState.playing) {
+      final shouldPlay = youtube.value.playerState != PlayerState.playing;
+      if (!shouldPlay) {
         await youtube.pauseVideo();
       } else {
         await youtube.playVideo();
       }
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      await _publishPlayback(statusOverride: shouldPlay ? 'playing' : 'paused');
     } else {
       if (player == null) return;
       if (player.value.isPlaying) {
@@ -916,8 +1016,10 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
       } else {
         await player.play();
       }
+      await _publishPlayback(
+        statusOverride: player.value.isPlaying ? 'playing' : 'paused',
+      );
     }
-    await _publishPlayback();
   }
 
   Future<void> _seek(double value) async {
@@ -931,7 +1033,8 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
     } else {
       return;
     }
-    await _publishPlayback();
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    await _publishPlayback(positionOverrideMs: value.round());
   }
 
   Future<void> _sendReaction(String type) async {
@@ -1066,7 +1169,7 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
                   const Padding(
                     padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
                     child: Text(
-                      'Playback is shared with room members. Only the host or session starter can control it.',
+                      'Play, pause and seek together. Controls are shared with all room members.',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: roomMuted, fontSize: 11),
                     ),

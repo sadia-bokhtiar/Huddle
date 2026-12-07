@@ -182,6 +182,17 @@ class PostService {
     );
   }
 
+  static Future<void> deletePost(int postId) async {
+    await GraphQlService.execute(
+      r'''
+      mutation DeletePost($postId: Int!) {
+        deletePost(postId: $postId)
+      }
+      ''',
+      variables: {'postId': postId},
+    );
+  }
+
   static Future<Map<String, dynamic>> fetchRating(int postId) async {
     final response = await http.get(
       Uri.parse('${AuthService.baseUrl}/posts/$postId/rating'),

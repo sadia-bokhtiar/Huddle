@@ -389,6 +389,15 @@ class RoomService {
     throw _errorFrom(response, 'Could not add this YouTube video');
   }
 
+  static Future<void> deleteMedia(int roomId, int mediaId) async {
+    final response = await http.delete(
+      _uri('/rooms/$roomId/media/$mediaId'),
+      headers: await _headers(),
+    );
+    if (response.statusCode == 200) return;
+    throw _errorFrom(response, 'Could not remove this room media');
+  }
+
   static Future<Uint8List> downloadMediaFile(int roomId, String fileUrl) async {
     final token = await AuthService.getToken();
     if (token == null) throw Exception('Please sign in again');

@@ -107,6 +107,7 @@ class RoomMediaItem {
   final String title;
   final String mediaType;
   final String sourceType;
+  final int uploaderId;
   final String fileUrl;
   final String originalName;
   final int fileSize;
@@ -120,6 +121,7 @@ class RoomMediaItem {
     required this.title,
     required this.mediaType,
     required this.sourceType,
+    required this.uploaderId,
     required this.fileUrl,
     required this.originalName,
     required this.fileSize,
@@ -140,6 +142,7 @@ class RoomMediaItem {
       title: json['title'] as String? ?? 'Room media',
       mediaType: json['mediaType'] as String? ?? 'video',
       sourceType: json['sourceType'] as String? ?? 'upload',
+      uploaderId: (uploader['userId'] as num?)?.toInt() ?? 0,
       fileUrl: json['fileUrl'] as String? ?? '',
       originalName: json['originalName'] as String? ?? '',
       fileSize: (json['fileSize'] as num?)?.toInt() ?? 0,

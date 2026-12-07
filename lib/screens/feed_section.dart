@@ -135,6 +135,37 @@ class _FeedSectionState extends State<FeedSection> {
     }
   }
 
+  Future<void> _deletePost(Post post) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete this post?'),
+        content: const Text(
+          'The post, its comments, reactions, rating and uploaded media will be removed.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.tonal(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await PostService.deletePost(post.id);
+      if (mounted) {
+        setState(() => _posts.removeWhere((item) => item.id == post.id));
+      }
+    } catch (error) {
+      _showPostError(_friendlyError(error));
+    }
+  }
+
   void _showPostError(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -188,7 +219,7 @@ class _FeedSectionState extends State<FeedSection> {
           subtitle,
           style: const TextStyle(fontSize: 12, color: AppColors.muted),
         ),
-        if (trailing != null) trailing,
+        ?trailing,
       ],
     );
   }
@@ -260,6 +291,13 @@ class _FeedSectionState extends State<FeedSection> {
                   Icons.video_library_outlined,
                   'Video',
                   () => _openComposer(mediaType: FileType.video),
+                ),
+              ),
+              Expanded(
+                child: _createAction(
+                  Icons.folder_open_rounded,
+                  'Files',
+                  () => _openComposer(mediaType: FileType.media),
                 ),
               ),
               Expanded(
@@ -336,7 +374,7 @@ class _FeedSectionState extends State<FeedSection> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         for (final post in _posts) ...[
-          _PostCard(post: post),
+          _PostCard(post: post, onDelete: () => _deletePost(post)),
           const SizedBox(height: 14),
         ],
         if (_hasMore)
@@ -425,8 +463,9 @@ class _FeedSectionState extends State<FeedSection> {
 
 class _PostCard extends StatefulWidget {
   final Post post;
+  final VoidCallback onDelete;
 
-  const _PostCard({required this.post});
+  const _PostCard({required this.post, required this.onDelete});
 
   @override
   State<_PostCard> createState() => _PostCardState();
@@ -438,11 +477,22 @@ class _PostCardState extends State<_PostCard> {
   double _ratingAverage = 0;
   int _ratingCount = 0;
   int? _myRating;
+  int? _currentUserId;
 
   @override
   void initState() {
     super.initState();
     _loadRating();
+    _loadCurrentUser();
+  }
+
+  Future<void> _loadCurrentUser() async {
+    try {
+      final user = await AuthService.currentUser();
+      if (mounted) {
+        setState(() => _currentUserId = (user?['userId'] as num?)?.toInt());
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadRating() async {
@@ -569,6 +619,16 @@ class _PostCardState extends State<_PostCard> {
                   ],
                 ),
               ),
+              if (_currentUserId == post.authorId)
+                PopupMenuButton<String>(
+                  tooltip: 'Post options',
+                  onSelected: (value) {
+                    if (value == 'delete') widget.onDelete();
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 'delete', child: Text('Delete post')),
+                  ],
+                ),
             ],
           ),
           const SizedBox(height: 14),

@@ -1825,6 +1825,37 @@ app.get('/rooms/:roomId/media', auth, async (req, res) => {
   }
 });
 
+// Remove a room gallery item. Its uploader or the room host may remove it.
+app.delete('/rooms/:roomId/media/:mediaId', auth, async (req, res) => {
+  const roomId = parseRoomId(req.params.roomId);
+  const mediaId = parseRoomId(req.params.mediaId);
+  if (!roomId || !mediaId) return res.status(400).json({ error: 'Invalid media address' });
+  try {
+    const [rows] = await pool.query(
+      `SELECT m.uploader_id, m.storage_path, rm.role
+         FROM media_uploads m
+         JOIN room_members rm ON rm.room_id = m.room_id AND rm.user_id = ?
+        WHERE m.media_id = ? AND m.room_id = ? LIMIT 1`,
+      [req.userId, mediaId, roomId]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Room media not found' });
+    const item = rows[0];
+    if (Number(item.uploader_id) !== Number(req.userId) && item.role !== 'host') {
+      return res.status(403).json({ error: 'Only the uploader or room host can remove this media' });
+    }
+    await pool.query('DELETE FROM media_uploads WHERE media_id = ? AND room_id = ?', [mediaId, roomId]);
+    if (item.storage_path) {
+      await fs.promises.unlink(path.join(roomMediaDirectory, path.basename(item.storage_path)))
+        .catch((err) => { if (err.code !== 'ENOENT') console.error('Remove room media file error:', err.message); });
+    }
+    io.to(`room:${roomId}`).emit('media:deleted', { roomId, mediaId });
+    res.json({ deleted: true, roomId, mediaId });
+  } catch (err) {
+    console.error('Delete room media error:', err);
+    res.status(500).json({ error: 'Could not remove this room media' });
+  }
+});
+
 
 // Issue a short-lived token scoped to one private room file. HTML video and
 // image elements on Flutter Web cannot attach the Authorization header.
@@ -2032,10 +2063,6 @@ app.patch('/rooms/:roomId/watch-sessions/:sessionId', auth, async (req, res) => 
     if (rows.length === 0) {
       return res.status(403).json({ error: 'Active session or room membership not found' });
     }
-    if (Number(rows[0].started_by) !== Number(req.userId) && rows[0].role !== 'host') {
-      return res.status(403).json({ error: 'Only the host or session starter can control playback' });
-    }
-
     await pool.query(
       `UPDATE watch_sessions
           SET current_position_ms = ?, playback_status = ?
@@ -2372,6 +2399,7 @@ const graphSchema = buildSchema(`
   type Mutation {
     addRoomMessage(roomId: Int!, content: String!): RoomMessage!
     addComment(postId: Int!, content: String!): Comment!
+    deletePost(postId: Int!): Boolean!
     deleteComment(postId: Int!, commentId: Int!): Boolean!
     deleteRoomMessage(roomId: Int!, messageId: Int!): Boolean!
   }
@@ -2485,6 +2513,41 @@ app.post('/graphql', auth, async (req, res) => {
         },
         deleteComment: ({ postId, commentId }, { userId }) =>
           removePostComment(postId, commentId, userId),
+        deletePost: async ({ postId }, { userId }) => {
+          if (!Number.isInteger(postId) || postId < 1) throw new Error('Invalid post');
+          let connection;
+          let storagePath;
+          try {
+            connection = await pool.getConnection();
+            await connection.beginTransaction();
+            const [posts] = await connection.query(
+              `SELECT p.user_id, pm.storage_path
+                 FROM posts p LEFT JOIN post_media pm ON pm.post_id = p.post_id
+                WHERE p.post_id = ? FOR UPDATE`, [postId]
+            );
+            if (!posts.length) throw new Error('Post not found');
+            if (Number(posts[0].user_id) !== Number(userId)) {
+              throw new Error('Only the author can delete this post');
+            }
+            storagePath = posts[0].storage_path;
+            await connection.query('DELETE FROM comments WHERE post_id = ?', [postId]);
+            await connection.query('DELETE FROM reactions WHERE post_id = ?', [postId]);
+            await connection.query('DELETE FROM post_ratings WHERE post_id = ?', [postId]);
+            await connection.query('DELETE FROM post_media WHERE post_id = ?', [postId]);
+            await connection.query('DELETE FROM posts WHERE post_id = ?', [postId]);
+            await connection.commit();
+          } catch (err) {
+            if (connection) await connection.rollback();
+            throw err;
+          } finally {
+            if (connection) connection.release();
+          }
+          if (storagePath) {
+            await fs.promises.unlink(path.join(postMediaDirectory, path.basename(storagePath)))
+              .catch((err) => { if (err.code !== 'ENOENT') console.error('Remove post media file error:', err.message); });
+          }
+          return true;
+        },
         deleteRoomMessage: async ({ roomId, messageId }, { userId }) => {
           await removeRoomMessage(roomId, messageId, userId);
           io.to(`room:${roomId}`).emit('room:message-deleted', { messageId });
@@ -2965,7 +3028,21 @@ io.on('connection', (socket) => {
     if (socket.data.watchRoom) socket.leave(`watch:${socket.data.watchRoom}`);
     socket.data.watchRoom = roomId;
     socket.join(`watch:${roomId}`);
-    if (typeof acknowledge === 'function') acknowledge({ ok: true });
+    const [sessions] = await pool.query(
+      `SELECT session_id, current_position_ms, playback_status
+         FROM watch_sessions
+        WHERE room_id = ? AND session_status = 'active'
+        ORDER BY session_id DESC LIMIT 1`, [roomId]
+    );
+    const active = sessions[0];
+    if (typeof acknowledge === 'function') acknowledge({
+      ok: true,
+      state: active ? {
+        sessionId: active.session_id,
+        currentPositionMs: Number(active.current_position_ms),
+        playbackStatus: active.playback_status,
+      } : null,
+    });
   });
 
   socket.on('watch:state', async (payload = {}) => {
@@ -2986,9 +3063,7 @@ io.on('connection', (socket) => {
         LIMIT 1`,
       [socket.data.userId, sessionId, roomId]
     );
-    if (sessions.length === 0 ||
-        (Number(sessions[0].started_by) !== Number(socket.data.userId) &&
-         sessions[0].role !== 'host')) return;
+    if (sessions.length === 0) return;
 
     socket.to(`watch:${roomId}`).emit('watch:state', {
       sessionId,
@@ -2996,6 +3071,30 @@ io.on('connection', (socket) => {
       playbackStatus: payload.playbackStatus,
       updatedBy: socket.data.userId,
     });
+  });
+
+  socket.on('watch:open', async (payload = {}, acknowledge) => {
+    const roomId = parseRoomId(payload.roomId);
+    const mediaId = parseRoomId(payload.mediaId);
+    if (!roomId || !mediaId || socket.data.callRoom !== `call:${roomId}`) {
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Join the room call first' });
+      return;
+    }
+    try {
+      const [rows] = await pool.query(
+        `SELECT media_id FROM media_uploads
+          WHERE media_id = ? AND room_id = ? LIMIT 1`, [mediaId, roomId]
+      );
+      if (!rows.length) {
+        if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Room media not found' });
+        return;
+      }
+      socket.to(socket.data.callRoom).emit('watch:open', { roomId, mediaId });
+      if (typeof acknowledge === 'function') acknowledge({ ok: true });
+    } catch (err) {
+      console.error('Broadcast room watch open error:', err);
+      if (typeof acknowledge === 'function') acknowledge({ ok: false, error: 'Could not open this video for call members' });
+    }
   });
 
   socket.on('watch:reaction', (payload = {}) => {
@@ -3099,6 +3198,27 @@ io.on('connection', (socket) => {
     io.to(targetId).emit('call:signal', {
       fromId: socket.id,
       signal: payload.signal,
+    });
+  });
+
+  socket.on('call:screen-state', (payload = {}) => {
+    if (!socket.data.callRoom) return;
+    const streamId = typeof payload.streamId === 'string' && payload.streamId.length <= 200
+      ? payload.streamId
+      : null;
+    socket.to(socket.data.callRoom).emit('call:screen-state', {
+      peerId: socket.id,
+      streamId,
+    });
+  });
+
+  socket.on('call:reaction', (payload = {}) => {
+    if (!socket.data.callRoom) return;
+    const allowed = new Set(['❤️', '😂', '👏', '😮']);
+    if (typeof payload.reaction !== 'string' || !allowed.has(payload.reaction)) return;
+    socket.to(socket.data.callRoom).emit('call:reaction', {
+      peerId: socket.id,
+      reaction: payload.reaction,
     });
   });
 
