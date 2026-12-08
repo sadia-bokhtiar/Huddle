@@ -10,6 +10,7 @@ import '../services/room_service.dart';
 import '../theme/room_colors.dart';
 import 'room_media_screen.dart';
 import 'room_explore_screen.dart';
+import 'home_screen.dart';
 
 /// A small room video call using a peer-to-peer mesh. Each participant joins
 /// the same room and negotiates a WebRTC connection with the other members.
@@ -53,6 +54,7 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
   int _webCameraIndex = 0;
   bool _sharingScreen = false;
   bool _endingScreenShare = false;
+  bool _endingCall = false;
   int? _callId;
   String _callStatus = 'Connecting to the room…';
   String? _error;
@@ -587,8 +589,28 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
   }
 
   Future<void> _leaveCall() async {
+    if (_endingCall) return;
+    setState(() => _endingCall = true);
     _realtime?.emit('call:leave', {});
-    if (mounted) Navigator.of(context).pop();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.of(context).pop();
+    });
+  }
+
+  void _dismissFailedCall() {
+    if (_endingCall) return;
+    setState(() => _endingCall = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.of(context).pop();
+    });
+  }
+
+  void _minimizeCall() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => HomeScreen(backgroundCallRoom: widget.room),
+      ),
+    );
   }
 
   void _openSharedMedia() {
@@ -692,171 +714,211 @@ class _RoomCallScreenState extends State<RoomCallScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: roomBlack,
-      appBar: AppBar(
+    return PopScope<void>(
+      canPop: _endingCall,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _minimizeCall();
+      },
+      child: Scaffold(
         backgroundColor: roomBlack,
-        foregroundColor: roomText,
-        title: Text('${widget.room.name} · Video call'),
-        actions: [
-          if (!_loading && _error == null)
-            IconButton(
-              tooltip: 'Watch room media while staying in the call',
-              onPressed: _openSharedMedia,
-              icon: const Icon(Icons.movie_outlined, color: roomRed),
-            ),
-          if (!_loading && _error == null)
-            IconButton(
-              tooltip: 'Explore the world together',
-              onPressed: _openRoomMap,
-              icon: const Icon(Icons.public_rounded, color: roomRed),
-            ),
-        ],
-      ),
-      body: SafeArea(
-        child: _loading
-            ? const Center(child: CircularProgressIndicator(color: roomRed))
-            : _error != null
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.videocam_off_rounded,
-                        color: roomRed,
-                        size: 48,
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        _error!,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(color: roomMuted),
-                      ),
-                      const SizedBox(height: 14),
-                      FilledButton(
-                        onPressed: () => Navigator.pop(context),
-                        child: const Text('Back to room'),
-                      ),
-                    ],
-                  ),
-                ),
-              )
-            : Column(
-                children: [
-                  Expanded(child: _buildVideoGrid()),
-                  if (_liveReaction != null)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 2),
-                      child: Text(
-                        _liveReaction!,
-                        style: const TextStyle(fontSize: 24),
-                      ),
-                    ),
-                  if (_comments.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 4,
-                      ),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          '${_comments.last.senderName}: ${_comments.last.text}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: roomText, fontSize: 12),
-                        ),
-                      ),
-                    ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _commentController,
-                            style: const TextStyle(color: roomText),
-                            decoration: const InputDecoration(
-                              hintText: 'Write a live comment…',
-                              isDense: true,
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          onPressed: _sendingComment ? null : _sendComment,
-                          icon: const Icon(Icons.send_rounded, color: roomRed),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-                    child: Wrap(
-                      alignment: WrapAlignment.center,
-                      spacing: 10,
-                      runSpacing: 8,
-                      children: [
-                        for (final emoji in ['❤️', '😂', '👏', '😮'])
-                          IconButton(
-                            onPressed: () => _sendReaction(emoji),
-                            icon: Text(
-                              emoji,
-                              style: const TextStyle(fontSize: 21),
-                            ),
-                          ),
-                        _callButton(
-                          icon: _muted
-                              ? Icons.mic_off_rounded
-                              : Icons.mic_rounded,
-                          label: _muted ? 'Unmute' : 'Mute',
-                          onPressed: _toggleMute,
-                          active: _muted,
-                        ),
-                        _callButton(
-                          icon: _cameraOff
-                              ? Icons.videocam_off_rounded
-                              : Icons.videocam_rounded,
-                          label: _cameraOff ? 'Camera on' : 'Camera off',
-                          onPressed: _toggleCamera,
-                          active: _cameraOff,
-                        ),
-                        _callButton(
-                          icon: Icons.cameraswitch_rounded,
-                          label: 'Switch camera',
-                          onPressed: _switchCamera,
-                          active: _cameraSwitching,
-                        ),
-                        _callButton(
-                          icon: _sharingScreen
-                              ? Icons.stop_screen_share_rounded
-                              : Icons.screen_share_rounded,
-                          label: _sharingScreen
-                              ? 'Stop share'
-                              : kIsWeb
-                              ? 'Share tab'
-                              : 'Share screen',
-                          tooltip: kIsWeb
-                              ? 'Choose Chrome Tab and select the tab you want to share'
-                              : null,
-                          onPressed: _toggleScreenShare,
-                          active: _sharingScreen,
-                        ),
-                        FloatingActionButton(
-                          heroTag: 'end-room-call',
-                          backgroundColor: Colors.redAccent,
-                          onPressed: _leaveCall,
-                          child: const Icon(
-                            Icons.call_end_rounded,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
+        appBar: AppBar(
+          backgroundColor: roomBlack,
+          foregroundColor: roomText,
+          automaticallyImplyLeading: false,
+          leading: IconButton(
+            tooltip: 'Minimize call',
+            onPressed: _minimizeCall,
+            icon: const Icon(Icons.keyboard_arrow_down_rounded),
+          ),
+          title: Text('${widget.room.name} · Video call'),
+          actions: [
+            if (!_loading && _error == null)
+              IconButton(
+                tooltip: 'Open room media and files',
+                onPressed: _openSharedMedia,
+                icon: const Icon(Icons.folder_shared_rounded, color: roomRed),
               ),
+            if (!_loading && _error == null)
+              IconButton(
+                tooltip: 'Explore the world together',
+                onPressed: _openRoomMap,
+                icon: const Icon(Icons.public_rounded, color: roomRed),
+              ),
+          ],
+        ),
+        body: SafeArea(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator(color: roomRed))
+              : _error != null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.videocam_off_rounded,
+                          color: roomRed,
+                          size: 48,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          _error!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: roomMuted),
+                        ),
+                        const SizedBox(height: 14),
+                        FilledButton(
+                          onPressed: _dismissFailedCall,
+                          child: const Text('Back to room'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : Column(
+                  children: [
+                    Expanded(child: _buildVideoGrid()),
+                    if (_liveReaction != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 2),
+                        child: Text(
+                          _liveReaction!,
+                          style: const TextStyle(fontSize: 24),
+                        ),
+                      ),
+                    if (_comments.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 4,
+                        ),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            '${_comments.last.senderName}: ${_comments.last.text}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: roomText,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                      ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _commentController,
+                              style: const TextStyle(color: roomText),
+                              decoration: const InputDecoration(
+                                hintText: 'Write a live comment…',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: _sendingComment ? null : _sendComment,
+                            icon: const Icon(
+                              Icons.send_rounded,
+                              color: roomRed,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                      child: Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: 10,
+                        runSpacing: 8,
+                        children: [
+                          for (final emoji in ['❤️', '😂', '👏', '😮'])
+                            IconButton(
+                              onPressed: () => _sendReaction(emoji),
+                              icon: Text(
+                                emoji,
+                                style: const TextStyle(fontSize: 21),
+                              ),
+                            ),
+                          _callButton(
+                            icon: _muted
+                                ? Icons.mic_off_rounded
+                                : Icons.mic_rounded,
+                            label: _muted ? 'Unmute' : 'Mute',
+                            onPressed: _toggleMute,
+                            active: _muted,
+                          ),
+                          _callButton(
+                            icon: _cameraOff
+                                ? Icons.videocam_off_rounded
+                                : Icons.videocam_rounded,
+                            label: _cameraOff ? 'Camera on' : 'Camera off',
+                            onPressed: _toggleCamera,
+                            active: _cameraOff,
+                          ),
+                          _callButton(
+                            icon: Icons.cameraswitch_rounded,
+                            label: 'Switch camera',
+                            onPressed: _switchCamera,
+                            active: _cameraSwitching,
+                          ),
+                          _callButton(
+                            icon: Icons.folder_open_rounded,
+                            label: 'Files',
+                            tooltip:
+                                'Upload room media without ending the call',
+                            onPressed: () => _openCallFiles(),
+                            active: false,
+                          ),
+                          _callButton(
+                            icon: _sharingScreen
+                                ? Icons.stop_screen_share_rounded
+                                : Icons.screen_share_rounded,
+                            label: _sharingScreen
+                                ? 'Stop share'
+                                : kIsWeb
+                                ? 'Share tab'
+                                : 'Share screen',
+                            tooltip: kIsWeb
+                                ? 'Choose Chrome Tab and select the tab you want to share'
+                                : null,
+                            onPressed: _toggleScreenShare,
+                            active: _sharingScreen,
+                          ),
+                          FloatingActionButton(
+                            heroTag: 'end-room-call',
+                            backgroundColor: Colors.redAccent,
+                            onPressed: _leaveCall,
+                            child: const Icon(
+                              Icons.call_end_rounded,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+
+  void _openCallFiles() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        settings: const RouteSettings(name: '/room-media'),
+        builder: (_) => RoomMediaScreen(
+          room: widget.room,
+          callInBackground: true,
+          autoOpenUploadOptions: true,
+          onWatchOpen: _broadcastWatchOpen,
+        ),
       ),
     );
   }

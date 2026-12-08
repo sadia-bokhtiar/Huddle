@@ -295,13 +295,6 @@ class _FeedSectionState extends State<FeedSection> {
               ),
               Expanded(
                 child: _createAction(
-                  Icons.folder_open_rounded,
-                  'Files',
-                  () => _openComposer(mediaType: FileType.media),
-                ),
-              ),
-              Expanded(
-                child: _createAction(
                   Icons.edit_note_rounded,
                   'Write',
                   _openComposer,

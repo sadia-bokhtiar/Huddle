@@ -2903,6 +2903,19 @@ io.on('connection', (socket) => {
           newParticipants.flat()
         );
       }
+      const retryInviteIds = memberRows
+        .filter((member) => Number(member.user_id) !== Number(socket.data.userId))
+        .map((member) => Number(member.user_id));
+      if (retryInviteIds.length) {
+        await pool.query(
+          `UPDATE call_participants
+              SET call_status = 'invited', joined_at = NULL, left_at = NULL
+            WHERE call_id = ? AND user_id IN (${retryInviteIds.map(() => '?').join(', ')})
+              AND (call_status IN ('left', 'declined', 'missed')
+                   OR (call_status = 'accepted' AND joined_at IS NULL))`,
+          [callId, ...retryInviteIds]
+        );
+      }
       const callerState = existingParticipants.find(
         (row) => Number(row.user_id) === Number(socket.data.userId)
       );
@@ -3106,6 +3119,30 @@ io.on('connection', (socket) => {
       reactionType: payload.reactionType,
       userId: socket.data.userId,
     });
+  });
+
+  socket.on('watch:close', async (payload = {}) => {
+    const roomId = parseRoomId(payload.roomId);
+    const sessionId = parseRoomId(payload.sessionId);
+    if (!roomId || !sessionId || socket.data.watchRoom !== roomId) return;
+    try {
+      const [sessions] = await pool.query(
+        `SELECT session_id FROM watch_sessions ws
+          JOIN room_members rm ON rm.room_id = ws.room_id AND rm.user_id = ?
+         WHERE ws.session_id = ? AND ws.room_id = ? AND ws.session_status = 'active'
+         LIMIT 1`,
+        [socket.data.userId, sessionId, roomId]
+      );
+      if (!sessions.length) return;
+      await pool.query(
+        `UPDATE watch_sessions SET session_status = 'ended'
+          WHERE session_id = ? AND room_id = ? AND session_status = 'active'`,
+        [sessionId, roomId]
+      );
+      socket.to(`watch:${roomId}`).emit('watch:close', { roomId, sessionId });
+    } catch (err) {
+      console.error('Close shared playback error:', err.message);
+    }
   });
 
   socket.on('call:join', async (payload = {}, acknowledge) => {

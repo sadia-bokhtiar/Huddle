@@ -28,8 +28,14 @@ const Color pink = Color(0xFFF7DDE6);
 class HomeScreen extends StatefulWidget {
   final String? name;
   final String? huddleId;
+  final RoomData? backgroundCallRoom;
 
-  const HomeScreen({super.key, this.name, this.huddleId});
+  const HomeScreen({
+    super.key,
+    this.name,
+    this.huddleId,
+    this.backgroundCallRoom,
+  });
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -43,7 +49,9 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    unawaited(_connectCallNotifications());
+    if (widget.backgroundCallRoom == null) {
+      unawaited(_connectCallNotifications());
+    }
   }
 
   Future<void> _connectCallNotifications() async {
@@ -113,6 +121,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     if (accept != true) {
       _liveCalls?.emit('call:respond', {'callId': callId, 'accept': false});
+      _seenIncomingCalls.remove(callId);
       return;
     }
     try {
@@ -141,7 +150,9 @@ class _HomeScreenState extends State<HomeScreen> {
           builder: (_) => RoomCallScreen(room: selectedRoom!, callId: callId),
         ),
       );
+      _seenIncomingCalls.remove(callId);
     } catch (error) {
+      _seenIncomingCalls.remove(callId);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not open the call: $error')),
@@ -350,6 +361,8 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Column(
               children: [
                 _buildTopBar(),
+                if (widget.backgroundCallRoom != null)
+                  _backgroundCallBanner(widget.backgroundCallRoom!),
                 Expanded(
                   child: IndexedStack(
                     index: _selectedIndex,
@@ -368,6 +381,39 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
       bottomNavigationBar: _buildBottomNavigation(),
+    );
+  }
+
+  Widget _backgroundCallBanner(RoomData room) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: lavender,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.call_rounded, color: Colors.white),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '${room.name} call is continuing',
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text(
+              'Return to call',
+              style: TextStyle(color: Colors.white),
+            ),
+          ),
+        ],
+      ),
     );
   }
 

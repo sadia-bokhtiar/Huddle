@@ -23,12 +23,14 @@ String _mediaError(Object error) {
 class RoomMediaScreen extends StatefulWidget {
   final RoomData room;
   final bool callInBackground;
+  final bool autoOpenUploadOptions;
   final ValueChanged<RoomMediaItem>? onWatchOpen;
 
   const RoomMediaScreen({
     super.key,
     required this.room,
     this.callInBackground = false,
+    this.autoOpenUploadOptions = false,
     this.onWatchOpen,
   });
 
@@ -50,6 +52,11 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
     _loadMedia();
     _loadCurrentUser();
     _connectGalleryRealtime();
+    if (widget.autoOpenUploadOptions) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showUploadOptions();
+      });
+    }
   }
 
   Future<void> _loadCurrentUser() async {
@@ -129,10 +136,16 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
     FileType type, {
     List<String>? allowedExtensions,
   }) async {
-    final file = await FilePicker.pickFile(
-      type: type,
-      allowedExtensions: allowedExtensions,
-    );
+    PlatformFile? file;
+    try {
+      file = await FilePicker.pickFile(
+        type: type,
+        allowedExtensions: allowedExtensions,
+      );
+    } catch (error) {
+      if (mounted) _showMessage(_mediaError(error));
+      return;
+    }
     if (file == null || !mounted) return;
     int? size;
     try {
@@ -166,6 +179,9 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
         _uploading = false;
       });
       _showMessage('Added “${uploaded.title}” to the room.');
+      if (widget.callInBackground && uploaded.isVideo) {
+        _openMedia(uploaded);
+      }
     } catch (error) {
       if (!mounted) return;
       setState(() => _uploading = false);
@@ -406,7 +422,11 @@ class _RoomMediaScreenState extends State<RoomMediaScreen> {
       appBar: AppBar(
         backgroundColor: roomBlack,
         foregroundColor: roomText,
-        title: const Text('Room Media'),
+        title: Text(
+          widget.callInBackground
+              ? '${widget.room.name} · Files & media'
+              : 'Room Media',
+        ),
         actions: [
           if (!widget.callInBackground)
             IconButton(
@@ -792,6 +812,7 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
   RoomRealtimeService? _realtime;
   bool _loading = true;
   bool _applyingRemote = false;
+  bool _closingSharedWatch = false;
   final bool _canControl = true;
   double? _sliderPositionMs;
   String? _error;
@@ -856,6 +877,7 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
         _realtime = realtime;
         realtime.on('watch:state', _receivePlaybackState);
         realtime.on('watch:reaction', _receiveReaction);
+        realtime.on('watch:close', _receiveSharedClose);
         final joined = await realtime.emitWithAck('watch:join', {
           'roomId': widget.room.id,
         });
@@ -956,6 +978,35 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
     final data = _asMap(raw);
     final emoji = _emojiFor(data['reactionType'] as String? ?? 'like');
     if (mounted) setState(() => _reaction = emoji);
+  }
+
+  void _receiveSharedClose(dynamic raw) {
+    if (raw is! Map || _closingSharedWatch) return;
+    final data = Map<String, dynamic>.from(raw);
+    if ((data['roomId'] as num?)?.toInt() != widget.room.id ||
+        (data['sessionId'] as num?)?.toInt() != _session?.id ||
+        !mounted) {
+      return;
+    }
+    setState(() => _closingSharedWatch = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.of(context).maybePop();
+    });
+  }
+
+  void _closeSharedWatch() {
+    if (_closingSharedWatch) return;
+    final session = _session;
+    setState(() => _closingSharedWatch = true);
+    if (session != null) {
+      _realtime?.emit('watch:close', {
+        'roomId': widget.room.id,
+        'sessionId': session.id,
+      });
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.of(context).maybePop();
+    });
   }
 
   Future<void> _publishPlayback({
@@ -1093,89 +1144,102 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
   Widget build(BuildContext context) {
     final player = _player;
     final youtubePlayer = _youtubePlayer;
-    return Scaffold(
-      backgroundColor: roomBlack,
-      appBar: AppBar(
+    return PopScope<void>(
+      canPop: _closingSharedWatch,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _closeSharedWatch();
+      },
+      child: Scaffold(
         backgroundColor: roomBlack,
-        foregroundColor: roomText,
-        title: Text(
-          widget.media.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
+        appBar: AppBar(
+          backgroundColor: roomBlack,
+          foregroundColor: roomText,
+          leading: IconButton(
+            tooltip: 'Stop shared playback for everyone',
+            onPressed: _closeSharedWatch,
+            icon: const Icon(Icons.close_rounded),
+          ),
+          title: Text(
+            widget.media.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          actions: [
+            if (!widget.callInBackground)
+              IconButton(
+                tooltip: 'Open room video call',
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    settings: const RouteSettings(
+                      name: RoomCallScreen.routeName,
+                    ),
+                    builder: (_) => RoomCallScreen(room: widget.room),
+                  ),
+                ),
+                icon: const Icon(Icons.video_call_rounded, color: roomRed),
+              ),
+          ],
         ),
-        actions: [
-          if (!widget.callInBackground)
-            IconButton(
-              tooltip: 'Open room video call',
-              onPressed: () => Navigator.of(context).push(
-                MaterialPageRoute(
-                  settings: const RouteSettings(name: RoomCallScreen.routeName),
-                  builder: (_) => RoomCallScreen(room: widget.room),
-                ),
-              ),
-              icon: const Icon(Icons.video_call_rounded, color: roomRed),
-            ),
-        ],
-      ),
-      body: SafeArea(
-        child: _loading
-            ? const Center(child: CircularProgressIndicator(color: roomRed))
-            : _error != null
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Text(
-                    _error!,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(color: roomMuted),
-                  ),
-                ),
-              )
-            : Column(
-                children: [
-                  if (widget.callInBackground) _callInBackgroundBanner(),
-                  Expanded(
-                    child: Center(
-                      child: AspectRatio(
-                        aspectRatio: player?.value.isInitialized == true
-                            ? player!.value.aspectRatio
-                            : 16 / 9,
-                        child: youtubePlayer != null
-                            ? YoutubePlayer(
-                                controller: youtubePlayer,
-                                aspectRatio: 16 / 9,
-                              )
-                            : player?.value.isInitialized == true
-                            ? VideoPlayer(player!)
-                            : const Center(
-                                child: CircularProgressIndicator(
-                                  color: roomRed,
-                                ),
-                              ),
-                      ),
-                    ),
-                  ),
-                  if (_reaction != null)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Text(
-                        _reaction!,
-                        style: const TextStyle(fontSize: 40),
-                      ),
-                    ),
-                  youtubePlayer != null
-                      ? _youtubeControls(youtubePlayer)
-                      : _playerControls(player),
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
+        body: SafeArea(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator(color: roomRed))
+              : _error != null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
                     child: Text(
-                      'Play, pause and seek together. Controls are shared with all room members.',
+                      _error!,
                       textAlign: TextAlign.center,
-                      style: TextStyle(color: roomMuted, fontSize: 11),
+                      style: const TextStyle(color: roomMuted),
                     ),
                   ),
-                ],
-              ),
+                )
+              : Column(
+                  children: [
+                    if (widget.callInBackground) _callInBackgroundBanner(),
+                    Expanded(
+                      child: Center(
+                        child: AspectRatio(
+                          aspectRatio: player?.value.isInitialized == true
+                              ? player!.value.aspectRatio
+                              : 16 / 9,
+                          child: youtubePlayer != null
+                              ? YoutubePlayer(
+                                  controller: youtubePlayer,
+                                  aspectRatio: 16 / 9,
+                                )
+                              : player?.value.isInitialized == true
+                              ? VideoPlayer(player!)
+                              : const Center(
+                                  child: CircularProgressIndicator(
+                                    color: roomRed,
+                                  ),
+                                ),
+                        ),
+                      ),
+                    ),
+                    if (_reaction != null)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Text(
+                          _reaction!,
+                          style: const TextStyle(fontSize: 40),
+                        ),
+                      ),
+                    youtubePlayer != null
+                        ? _youtubeControls(youtubePlayer)
+                        : _playerControls(player),
+                    const Padding(
+                      padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
+                      child: Text(
+                        'Play, pause and seek together. Controls are shared with all room members.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: roomMuted, fontSize: 11),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
       ),
     );
   }
@@ -1272,9 +1336,7 @@ class _RoomWatchScreenState extends State<RoomWatchScreen> {
             style: TextStyle(color: roomText, fontWeight: FontWeight.w700),
           ),
           trailing: TextButton(
-            onPressed: () => Navigator.of(context).popUntil(
-              (route) => route.settings.name == RoomCallScreen.routeName,
-            ),
+            onPressed: _closeSharedWatch,
             child: const Text('Return to call'),
           ),
         ),
