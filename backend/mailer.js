@@ -4,14 +4,18 @@ require('dotenv').config();
 // MAIL_DEV_CONSOLE=true  -> no real email, the code is printed in this terminal
 // MAIL_DEV_CONSOLE=false -> real email through Gmail (needs MAIL_USER + MAIL_APP_PASSWORD)
 const devConsole = process.env.MAIL_DEV_CONSOLE === 'true';
+const mailUser = (process.env.MAIL_USER || '').trim();
+// Google displays App Passwords with visual spaces; SMTP expects the 16
+// characters only. Normalize copied Render/local values before authenticating.
+const mailAppPassword = (process.env.MAIL_APP_PASSWORD || '').replace(/\s+/g, '');
 
 const transporter = devConsole
   ? null
   : nodemailer.createTransport({
       service: 'gmail',
       auth: {
-        user: process.env.MAIL_USER,
-        pass: process.env.MAIL_APP_PASSWORD,
+        user: mailUser,
+        pass: mailAppPassword,
       },
     });
 
@@ -22,7 +26,7 @@ async function sendVerificationCode(to, code) {
   }
 
   await transporter.sendMail({
-    from: `"Huddle" <${process.env.MAIL_USER}>`,
+    from: `"Huddle" <${mailUser}>`,
     to,
     subject: 'Your Huddle verification code',
     text:
