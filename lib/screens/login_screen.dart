@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'dart:async';
+
 import '../services/auth_service.dart';
 import 'signup_screen.dart';
 import 'verify_email_screen.dart';
@@ -28,6 +30,9 @@ class _LoginScreenState extends State<LoginScreen> {
 
   String _friendlyError(Object error) {
     final text = error.toString();
+    if (error is TimeoutException) {
+      return 'The server took too long to respond. Please try again.';
+    }
     if (text.startsWith('Exception: ')) {
       return text.replaceFirst('Exception: ', '');
     }
@@ -46,10 +51,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
       // Step 1: password is checked and a 6-digit code is emailed.
       // The token only comes after the code is entered (step 2).
-      final sentTo = await AuthService.login(
-        email: email,
-        password: password,
-      );
+      final sentTo = await AuthService.login(email: email, password: password);
 
       if (!mounted) return;
 
@@ -68,16 +70,13 @@ class _LoginScreenState extends State<LoginScreen> {
       // Password was right, but the email is not verified yet:
       // the server just sent a fresh code, so ask for it.
       Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => VerifyEmailScreen(email: e.email),
-        ),
+        MaterialPageRoute(builder: (_) => VerifyEmailScreen(email: e.email)),
       );
     } catch (e) {
       if (!mounted) return;
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(_friendlyError(e))),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(_friendlyError(e))));
     } finally {
       if (mounted) {
         setState(() => _isLoading = false);
@@ -149,8 +148,9 @@ class _LoginScreenState extends State<LoginScreen> {
                         prefixIcon: const Icon(Icons.lock_outline),
                         border: const OutlineInputBorder(),
                         suffixIcon: IconButton(
-                          tooltip:
-                              _hidePassword ? 'Show password' : 'Hide password',
+                          tooltip: _hidePassword
+                              ? 'Show password'
+                              : 'Hide password',
                           icon: Icon(
                             _hidePassword
                                 ? Icons.visibility_off

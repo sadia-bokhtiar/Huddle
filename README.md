@@ -29,9 +29,15 @@ before deploying. Do not put `.env` or database passwords in Git.
 
 In Render, connect this repository and set the MySQL host, app username,
 password, `DB_NAME=huddle`, `JWT_SECRET`, and `CORS_ORIGINS` in the service
-environment. For email OTP, also set `MAIL_USER` to the Gmail address and
-`MAIL_APP_PASSWORD` to its Google App Password (not the regular Gmail password).
-Keep the same `JWT_SECRET` between deploys. Deploy and confirm
+environment. Render Free blocks outbound SMTP on ports 25, 465, and 587, so
+Gmail SMTP cannot deliver hosted OTP emails on that plan. For Render Free, create
+a Resend account and set `RESEND_API_KEY`; the default sender
+`onboarding@resend.dev` can send to the Resend account's own email for testing.
+To send OTP to other Huddle users, verify a domain in Resend and set
+`RESEND_FROM` to an address on that domain. Resend currently offers a free
+transactional-email quota; check its pricing page for current limits. Local
+development can continue using `MAIL_USER` and `MAIL_APP_PASSWORD` over Gmail
+SMTP. Keep the same `JWT_SECRET` between deploys. Deploy and confirm
 `/health` reports `database: connected`. Socket.IO calls require the service to
 allow WebSocket upgrades. Uploaded files currently use local disk; configure a
 persistent disk or object storage before relying on hosted uploads, since an
